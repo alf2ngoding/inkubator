@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>IoT Dashboard Monitoring</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap">
+    <link rel="stylesheet" href="css/style.css">
+
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <!--
+        URL resolver — harus ada di <head> sebelum script lain.
+        Dibaca oleh api.js. Mendukung localhost maupun ngrok/tunnel.
+    -->
+    <script>
+        window.getApiUrl = function(path) {
+            const saved = localStorage.getItem('backendUrl');
+            return (saved && saved.trim()) ? saved.replace(/\/$/, '') + path : path;
+        };
+    </script>
+</head>
+<body>
+
+<!-- ═══════════════════════════════════════════════════
+     NAVBAR
+════════════════════════════════════════════════════ -->
+<nav class="navbar">
+    <div class="nav-content">
+        <div class="nav-left">
+            <h1 class="nav-title">IOT DASHBOARD MONITORING</h1>
+        </div>
+
+        <div class="nav-right">
+            <div class="nav-time-wrapper">
+                <span class="pulse-icon" id="pulse-icon"></span>
+                <span class="nav-waktu" id="realtime-clock">--:--:--</span>
+            </div>
+
+            <div class="nav-divider"></div>
+
+            <!-- Tombol START / STOP -->
+            <button class="btn-start-stop stopped" id="btn-start-stop" onclick="toggleStartStop()">
+                <svg id="icon-start-stop" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <polygon points="5,3 19,12 5,21"></polygon>
+                </svg>
+                <span id="label-start-stop">START</span>
+            </button>
+
+            <div class="nav-divider"></div>
+
+            <!-- Pengaturan backend URL -->
+            <button onclick="toggleNgrokPanel()" style="
+                background:transparent; border:1px solid rgba(255,255,255,0.2);
+                color:rgba(255,255,255,0.5); padding:7px 10px; border-radius:4px;
+                cursor:pointer; font-size:14px; font-family:'Space Mono',monospace;
+                transition:all 0.3s;"
+                onmouseover="this.style.color='#fff';this.style.borderColor='#fff'"
+                onmouseout="this.style.color='rgba(255,255,255,0.5)';this.style.borderColor='rgba(255,255,255,0.2)'">⚙</button>
+
+            <!-- Link Google Sheets -->
+            <button class="btn-check-data" onclick="cekFullData()">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                     stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                </svg>
+                CHECK FULL DATA
+            </button>
+        </div>
+    </div>
+</nav>
+
+<!-- ═══════════════════════════════════════════════════
+     PANEL NGROK (dropdown dari ⚙)
+════════════════════════════════════════════════════ -->
+<div id="ngrok-panel">
+    <p class="ngrok-label">BACKEND URL — kosongkan untuk localhost</p>
+    <div class="ngrok-row">
+        <input id="input-backend-url" type="text"
+               placeholder="https://xxxx.ngrok-free.app"
+               autocomplete="off" spellcheck="false">
+        <button class="btn-ngrok-save" onclick="simpanBackendUrl()">Simpan</button>
+    </div>
+    <div id="ngrok-status"></div>
+</div>
+
+
+<!-- ═══════════════════════════════════════════════════
+     KONTEN UTAMA
+════════════════════════════════════════════════════ -->
+<div class="container-utama">
+
+    <!-- ── CHART SUHU ──────────────────────────────── -->
+    <div class="dashboard-container">
+        <div class="header-chart">
+            <h2>
+                <span>TEMPERATURE CHART</span>
+                <span class="sub-text">PER 5 SECONDS</span>
+            </h2>
+        </div>
+
+        <div class="chart-wrapper">
+            <canvas id="tempChart"></canvas>
+        </div>
+
+        <div class="legend-container">
+            <div class="legend-item">
+                <span class="dot dht11"></span> DHT11
+            </div>
+            <div class="legend-item">
+                <span class="dot lm35"></span> TMP36
+            </div>
+        </div>
+
+        <!-- Bubble cards: sensor values -->
+        <div class="bubble-container">
+            <div class="bubble-box">
+                <span class="bubble-label" style="color:#a855f7;">DHT11 SENSOR</span>
+                <div>
+                    <span id="bubble-dht" class="bubble-value">--.-</span>
+                    <span class="bubble-unit">°C</span>
+                </div>
+            </div>
+            <div class="bubble-box">
+                <span class="bubble-label" style="color:#3b82f6;">TMP36 SENSOR</span>
+                <div>
+                    <span id="bubble-tmp" class="bubble-value">--.-</span>
+                    <span class="bubble-unit">°C</span>
+                </div>
+            </div>
+            <div class="bubble-box">
+                <span class="bubble-label" style="color:#10b981;">HUMIDITY</span>
+                <div>
+                    <span id="bubble-hum" class="bubble-value">--.-</span>
+                    <span class="bubble-unit">%</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Actuator status (data dari Arduino inkubator) -->
+        <div class="actuator-container">
+            <div class="actuator-card">
+                <span class="actuator-label">LAMPU 1+2</span>
+                <span class="actuator-value off" id="act-lampu12">--</span>
+            </div>
+            <div class="actuator-card">
+                <span class="actuator-label">LAMPU 3</span>
+                <span class="actuator-value off" id="act-lampu3">--</span>
+            </div>
+            <div class="actuator-card">
+                <span class="actuator-label">KIPAS</span>
+                <span class="actuator-value off" id="act-kipas">--</span>
+            </div>
+            <div class="actuator-card">
+                <span class="actuator-label">MOTOR</span>
+                <span class="actuator-value off" id="act-motor">--</span>
+            </div>
+            <div class="actuator-card">
+                <span class="actuator-label">STATE</span>
+                <span class="actuator-value val-state other" id="act-state">--</span>
+            </div>
+            <div class="actuator-card">
+                <span class="actuator-label">MODE LAMPU</span>
+                <span class="actuator-value off" id="act-mode">--</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- ── GAS QUALITY INDICATOR ──────────────────── -->
+    <section class="section-indikator">
+        <h2 class="section-indikator-title">
+            <span>GAS QUALITY INDICATOR</span>
+            <span class="sub-text-ind">PPM · REALTIME</span>
+        </h2>
+
+        <div id="ppm-indicator-box">
+            <div class="speedometer-canvas-wrapper">
+                <canvas id="gaugeCanvas"></canvas>
+            </div>
+
+            <div class="gauge-info-row">
+                <span id="ppm-status" class="ppm-status-text status-normal">NORMAL</span>
+                <div class="gauge-range-pills">
+                    <div class="range-pill">
+                        <span class="range-pill-dot c-normal"></span>
+                        <span class="range-pill-text">0 – 399 NORMAL</span>
+                    </div>
+                    <div class="range-pill">
+                        <span class="range-pill-dot c-waspada"></span>
+                        <span class="range-pill-text">400 – 599 WASPADA</span>
+                    </div>
+                    <div class="range-pill">
+                        <span class="range-pill-dot c-bahaya"></span>
+                        <span class="range-pill-text">≥ 600 BAHAYA</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- ── DATA LOGGING TABLE ──────────────────────── -->
+    <h2 class="judul-logging">
+        <span>DATA LOGGING</span>
+        <span class="sub-log">LIVE DATABASE · UPDATE TIAP 15 DETIK · MAX 100 DATA</span>
+    </h2>
+
+    <div class="table-wrapper">
+        <table>
+            <thead>
+                <tr>
+                    <th rowspan="2" style="width:22%">TIME</th>
+                    <th colspan="2" style="width:44%">TEMPERATURE</th>
+                    <th rowspan="2" style="width:17%">HUMIDITY</th>
+                    <th rowspan="2" style="width:17%">PPM (MQ2)</th>
+                </tr>
+                <tr>
+                    <th class="sub-th">DHT11</th>
+                    <th class="sub-th">TMP36</th>
+                </tr>
+            </thead>
+            <tbody id="data-container">
+                <tr>
+                    <td colspan="5" style="padding:100px;color:#888;text-align:center;">
+                        Menghubungkan ke server…<br>
+                        <span style="font-size:11px;color:#555;">(Pastikan node server.js sudah dijalankan)</span>
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+</div><!-- /container-utama -->
+
+<!-- ═══════════════════════════════════════════════════
+     SCRIPTS — urutan penting
+     1. api.js      — fetch layer (tidak ada DOM dependency)
+     2. chart-init.js — setup Chart.js + gauge canvas
+     3. app.js      — logic + polling + event handlers
+════════════════════════════════════════════════════ -->
+<script src="js/api.js"></script>
+<script src="js/chart-init.js"></script>
+<script src="js/app.js"></script>
+
+</body>
+</html>
