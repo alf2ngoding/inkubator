@@ -1,374 +1,419 @@
 /**
- * app.js — Logic utama dashboard
+ * js/app.js — Dashboard Logic v3
  *
- * Bertanggung jawab untuk:
- *   - State management (dashboardRunning, espOnline)
- *   - Update UI: bubble, tabel, actuator status, gauge
- *   - Polling interval: status (2s), data+chart (5s), tabel (15s)
- *   - Jam realtime (1s)
- *   - Toggle START/STOP
+ * Sinkronisasi penuh dengan inkubator_v7.ino publishSensor():
+ *   Field yang diterima: waktu, suhu, humi, lampu12, lampu3, kipas,
+ *   motor, modeLampu, modeKipas, state, emergency, sensorErr,
+ *   sensorFailsafe, rtcOK
  *
- * Bergantung pada: window.API (api.js), window.myChart, window.pushChartPoint,
- *                  window.setGaugeValue, window.resetGauge (chart-init.js)
+ *   DIHAPUS: dht11, tmp36, lm35, mq2/PPM — tidak ada di Arduino v7
+ *
+ * State values dari getStateStr() Arduino:
+ *   SENSOR_FAILSAFE, EMERGENCY, SENSOR_ERR, STARTUP,
+ *   MANUAL, COOLING, STABLE, HEATING_MILD, HEATING_STRONG
  */
 
-// ── State global ─────────────────────────────────────────────────────────────
-window.dashboardRunning = false; // disinkronkan oleh fetchStatus()
-window.espSedangOnline  = false;
-window._toggleBusy      = false;
-
-// ── Konstanta ─────────────────────────────────────────────────────────────────
-const ESP_TIMEOUT_MS   = 8000;
-const CHART_INTERVAL   = 5000;   // push titik chart tiap 5 detik
-const TABLE_INTERVAL   = 15000;  // refresh tabel tiap 15 detik
-const STATUS_INTERVAL  = 2000;   // poll status tiap 2 detik
-const TABLE_MAX_ROWS   = 100;
-
-// ── State internal ────────────────────────────────────────────────────────────
-let lastSensorWaktu    = '';     // dedup tabel
-let lastChartWaktu     = '';     // dedup chart data
-let lastDataTs         = 0;      // timestamp terima data valid
-let chartDataCache     = { dht: null, tmp: null }; // nilai terakhir untuk chart
-let tableRows          = [];     // FIFO tabel
-
-// ── Jam realtime ──────────────────────────────────────────────────────────────
-function tickClock() {
-    const d  = new Date();
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    const ss = String(d.getSeconds()).padStart(2, '0');
-    const el = document.getElementById('realtime-clock');
-    if (el) el.textContent = `${hh}:${mm}:${ss}`;
-}
-setInterval(tickClock, 1000);
-tickClock();
-
-// ── Update tampilan tombol + indikator LED ─────────────────────────────────────
-function updateUI() {
-    const btn   = document.getElementById('btn-start-stop');
-    const label = document.getElementById('label-start-stop');
-    const icon  = document.getElementById('icon-start-stop');
-    const pulse = document.getElementById('pulse-icon');
-    if (!btn || !label || !icon || !pulse) return;
-
-    const aktif = window.dashboardRunning && window.espSedangOnline;
-    pulse.style.backgroundColor = aktif ? '#22c55e' : '#ef4444';
-    pulse.style.boxShadow       = aktif ? '0 0 10px #22c55e' : '0 0 10px #ef4444';
-
-    if (window.dashboardRunning) {
-        btn.classList.remove('stopped');
-        label.textContent = 'STOP';
-        icon.innerHTML = '<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>';
-    } else {
-        btn.classList.add('stopped');
-        label.textContent = 'START';
-        icon.innerHTML = '<polygon points="5,3 19,12 5,21"></polygon>';
-    }
-}
-window.updateTampilanUI = updateUI; // compat alias
-
-// ── Bubble cards ─────────────────────────────────────────────────────────────
-function setBubble(dht, tmp, hum) {
-    const e = id => document.getElementById(id);
-    if (dht !== null) { const el = e('bubble-dht'); if (el) el.textContent = Number(dht).toFixed(1); }
-    else               { const el = e('bubble-dht'); if (el) el.textContent = '--.-'; }
-    if (tmp !== null) { const el = e('bubble-tmp'); if (el) el.textContent = Number(tmp).toFixed(2); }
-    else               { const el = e('bubble-tmp'); if (el) el.textContent = '--.-'; }
-    if (hum !== null) { const el = e('bubble-hum'); if (el) el.textContent = Number(hum).toFixed(1); }
-    else               { const el = e('bubble-hum'); if (el) el.textContent = '--.-'; }
-}
-
-// ── Actuator status cards ─────────────────────────────────────────────────────
-function updateActuators(item) {
-    const map = {
-        'act-lampu12': item.lampu12,
-        'act-lampu3':  item.lampu3,
-        'act-kipas':   item.kipas,
-        'act-motor':   item.motor === 'AKTIF' ? 'ON' : 'OFF',
-        'act-state':   item.state || '—',
-        'act-mode':    item.modeLampu || '—',
-    };
-
-    Object.entries(map).forEach(([id, val]) => {
-        const el = document.getElementById(id);
+// ════════════════════════════════════════════════════════════════════
+// JAM REALTIME (WIB / Asia Jakarta)
+// ════════════════════════════════════════════════════════════════════
+(function startClock() {
+    function tick() {
+        const el = document.getElementById('realtime-clock');
         if (!el) return;
-        el.textContent = val;
-        // Warna
-        el.className = 'actuator-value';
-        if (val === 'ON' || val === 'AKTIF') el.classList.add('on');
-        else el.classList.add('off');
-    });
-
-    // State badge warna khusus
-    const stateEl = document.getElementById('act-state');
-    if (stateEl) {
-        stateEl.className = 'actuator-value val-state';
-        const s = (item.state || '').toLowerCase();
-        if (s.includes('emergency')) stateEl.classList.add('emergency');
-        else if (s.includes('cooling') || s.includes('sensor')) stateEl.classList.add('cooling');
-        else if (s.includes('stable')) stateEl.classList.add('stable');
-        else stateEl.classList.add('other');
-        stateEl.textContent = item.state || '—';
-    }
-}
-
-// ── PPM Gauge + status badge ──────────────────────────────────────────────────
-const PPM_NORMAL  = 400;
-const PPM_WASPADA = 600;
-
-function updateGauge(ppm) {
-    const statusEl    = document.getElementById('ppm-status');
-    const containerEl = document.getElementById('ppm-indicator-box');
-
-    let text = 'NORMAL', color = '#22c55e', cls = 'status-normal';
-    if (ppm >= PPM_WASPADA)      { text = 'BAHAYA';  color = '#ef4444'; cls = 'status-bahaya'; }
-    else if (ppm >= PPM_NORMAL)  { text = 'WASPADA'; color = '#f59e0b'; cls = 'status-waspada'; }
-
-    if (statusEl) {
-        statusEl.textContent = text;
-        statusEl.className   = 'ppm-status-text ' + cls;
-    }
-    if (containerEl) {
-        containerEl.style.borderColor = color + '33';
-        containerEl.style.boxShadow   = `0 0 30px ${color}15`;
-    }
-
-    if (typeof window.setGaugeValue === 'function') window.setGaugeValue(ppm);
-}
-
-function setGaugeStop() {
-    const statusEl = document.getElementById('ppm-status');
-    if (statusEl) { statusEl.textContent = 'STOP'; statusEl.className = 'ppm-status-text status-bahaya'; }
-    if (typeof window.resetGauge === 'function') window.resetGauge();
-}
-
-// ── Tabel data logging ────────────────────────────────────────────────────────
-function renderTable() {
-    const container = document.getElementById('data-container');
-    if (!container) return;
-    container.innerHTML = tableRows.map(r => `
-        <tr>
-            <td style="color:#aaaaaa;font-size:12px">${r.waktu}</td>
-            <td class="val-dht">${r.dht} °C</td>
-            <td class="val-tmp">${r.tmp} °C</td>
-            <td class="val-hum">${r.hum} %</td>
-            <td class="val-mq">${r.mq}</td>
-        </tr>
-    `).join('');
-}
-
-function updateTable(data) {
-    if (!window.dashboardRunning) return;
-    if (!data || data.length === 0) return;
-
-    const waktuTerbaru = data[0].waktu;
-    if (waktuTerbaru === lastSensorWaktu) return;
-    lastSensorWaktu = waktuTerbaru;
-
-    const seen = new Set();
-    const rows = [];
-
-    for (const item of data) {
-        if (seen.has(item.waktu)) continue;
-        seen.add(item.waktu);
-
-        const waktu = new Date(item.waktu).toLocaleTimeString('id-ID', {
+        el.textContent = new Date().toLocaleTimeString('id-ID', {
+            timeZone: 'Asia/Jakarta',
             hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-        }).replace(/:/g, '.');
-
-        rows.push({
-            waktu,
-            dht: Number(item.dht11  || 0).toFixed(1),
-            tmp: Number(item.tmp36  || 0).toFixed(2),
-            hum: Number(item.humidity ?? item.hum ?? 0).toFixed(1),
-            mq:  Math.floor(Number(item.mq2 || 0))
         });
     }
+    tick();
+    setInterval(tick, 1000);
+})();
 
-    // Prepend, batasi max 100
-    tableRows = [...rows, ...tableRows].slice(0, TABLE_MAX_ROWS);
-    renderTable();
+// ════════════════════════════════════════════════════════════════════
+// SETTINGS PANEL
+// ════════════════════════════════════════════════════════════════════
+function toggleSettingsPanel() {
+    const panel = document.getElementById('settings-panel');
+    if (!panel) return;
+    panel.classList.toggle('visible');
+
+    // Isi field dengan nilai tersimpan
+    const urlInput = document.getElementById('input-backend-url');
+    if (urlInput) urlInput.value = localStorage.getItem('backendUrl') || '';
+
+    const intInput = document.getElementById('input-interval');
+    const saved    = parseInt(localStorage.getItem('tableInterval'), 10);
+    if (intInput && !isNaN(saved)) intInput.value = saved;
 }
 
-// ── Process data dari API → semua komponen ────────────────────────────────────
-function processData(data) {
-    if (!data || data.length === 0) {
-        setBubble(null, null, null);
+function simpanServerUrl() {
+    const input  = document.getElementById('input-backend-url');
+    const status = document.getElementById('server-url-status');
+    if (!input) return;
+
+    const val = input.value.trim();
+    localStorage.setItem('backendUrl', val);
+
+    if (status) {
+        status.textContent = val ? `✓ Disimpan: ${val}` : '✓ Mode localhost aktif';
+        status.style.color = '#4ade80';
+        setTimeout(() => { status.textContent = ''; }, 3000);
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+// INTERVAL REFRESH TABEL
+// ════════════════════════════════════════════════════════════════════
+let tableIntervalId  = null;
+let tableIntervalSec = 15;
+
+function applyTableInterval() {
+    const input   = document.getElementById('input-interval');
+    const msgEl   = document.getElementById('interval-current');
+    const badgeEl = document.getElementById('interval-badge');
+    if (!input) return;
+
+    let v = parseInt(input.value, 10);
+    if (isNaN(v) || v < 15) {
+        v = 15;
+        input.value = 15;
+        if (msgEl) {
+            msgEl.textContent = '⚠ Minimal 15 detik — diset ke 15s';
+            msgEl.style.color = '#f87171';
+            setTimeout(() => { msgEl.style.color = ''; }, 2500);
+        }
+    }
+
+    tableIntervalSec = v;
+    localStorage.setItem('tableInterval', v);
+
+    if (msgEl) msgEl.textContent = `Interval aktif: ${v}s`;
+    if (badgeEl) badgeEl.textContent = `${v}s`;
+
+    // Restart interval tabel
+    if (tableIntervalId) clearInterval(tableIntervalId);
+    tableIntervalId = setInterval(fetchTableData, v * 1000);
+}
+
+// Inisialisasi interval dari localStorage
+(function initInterval() {
+    const saved = parseInt(localStorage.getItem('tableInterval'), 10);
+    if (!isNaN(saved) && saved >= 15) tableIntervalSec = saved;
+
+    const inp = document.getElementById('input-interval');
+    if (inp) inp.value = tableIntervalSec;
+
+    const badge = document.getElementById('interval-badge');
+    if (badge) badge.textContent = `${tableIntervalSec}s`;
+
+    const lbl = document.getElementById('interval-current');
+    if (lbl) lbl.textContent = `Interval aktif: ${tableIntervalSec}s`;
+})();
+
+// ════════════════════════════════════════════════════════════════════
+// DOWNLOAD DATA (CSV / Excel)
+// ════════════════════════════════════════════════════════════════════
+async function downloadData(format) {
+    const dateEl = document.getElementById('filter-date');
+    const hourEl = document.getElementById('filter-hour');
+    const date   = dateEl ? dateEl.value : '';
+    const hour   = hourEl ? hourEl.value : '';
+
+    const rawData = await API.fetchDataFiltered(date || undefined, hour !== '' ? hour : undefined);
+    if (!rawData || rawData.length === 0) {
+        alert('Tidak ada data untuk filter yang dipilih.');
         return;
     }
 
-    const item = data[0];
-    const dht  = Number(item.dht11  || 0);
-    const tmp  = Number(item.tmp36  || 0);
-    const hum  = Number(item.humidity ?? item.hum ?? 0);
-    const mq   = Math.floor(Number(item.mq2 || 0));
+    // Header kolom sesuai field Arduino
+    const headers = [
+        'Waktu', 'Suhu (°C)', 'Humidity (%)',
+        'Lampu 1+2', 'Lampu 3', 'Kipas', 'Motor',
+        'Mode Lampu', 'Mode Kipas', 'State',
+        'Emergency', 'Sensor Error', 'Sensor Failsafe', 'RTC Sync'
+    ];
 
-    // Update timestamp untuk ESP timeout check
-    if (item.waktu !== lastChartWaktu) {
-        lastDataTs         = Date.now();
-        lastChartWaktu     = item.waktu;
-        chartDataCache.dht = dht.toFixed(1);
-        chartDataCache.tmp = tmp.toFixed(2);
-    }
+    const rows = rawData.map(d => [
+        d.waktu        || '',
+        d.suhu         ?? '',
+        d.humi         ?? '',
+        d.lampu12      || '',
+        d.lampu3       || '',
+        d.kipas        || '',
+        d.motor        || '',
+        d.modeLampu    || '',
+        d.modeKipas    || '',
+        d.state        || '',
+        d.emergency    ? 'YA' : 'TDK',
+        d.sensorErr    ? 'YA' : 'TDK',
+        d.sensorFailsafe ? 'YA' : 'TDK',
+        d.rtcOK        ? 'SYNC' : 'MILLIS'
+    ]);
 
-    const espAlive = (Date.now() - lastDataTs) < ESP_TIMEOUT_MS && lastDataTs > 0;
-
-    if (espAlive) {
-        setBubble(dht, tmp, hum);
+    if (format === 'csv') {
+        const csv  = [headers, ...rows].map(r => r.join(',')).join('\n');
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        triggerDownload(blob, `inkubator_${date || 'all'}.csv`);
     } else {
-        setBubble(null, null, null);
-    }
-
-    updateActuators(item);
-    updateGauge(mq);
-}
-
-// ── Chart update (push satu titik per interval) ──────────────────────────────
-let chartNullPushed = false;
-
-function pushChart() {
-    if (!window.dashboardRunning) return;
-
-    const espAlive = (Date.now() - lastDataTs) < ESP_TIMEOUT_MS && lastDataTs > 0;
-
-    if (!espAlive) {
-        if (!chartNullPushed) {
-            window.pushChartPoint(null, null);
-            chartNullPushed = true;
-        }
-        return;
-    }
-
-    chartNullPushed = false;
-    window.pushChartPoint(chartDataCache.dht, chartDataCache.tmp);
-}
-
-// ── Poll status ───────────────────────────────────────────────────────────────
-async function pollStatus() {
-    const status = await window.API.fetchStatus();
-
-    if (status === null) {
-        // Backend tidak bisa dihubungi
-        if (!window._toggleBusy) {
-            window.espSedangOnline  = false;
-            window.dashboardRunning = false;
-        }
-    } else {
-        if (!window._toggleBusy) {
-            window.dashboardRunning = status.running;
-        }
-        window.espSedangOnline = status.espOnline;
-    }
-
-    updateUI();
-
-    // Jika dashboard berhenti → reset gauge
-    if (!window.dashboardRunning) {
-        setBubble(null, null, null);
-        setGaugeStop();
+        // Excel-compatible TSV dengan BOM
+        const tsv  = [headers, ...rows].map(r => r.join('\t')).join('\n');
+        const blob = new Blob(['\uFEFF' + tsv], { type: 'application/vnd.ms-excel' });
+        triggerDownload(blob, `inkubator_${date || 'all'}.xls`);
     }
 }
 
-// ── Main data fetch cycle (chart + bubble + gauge) ────────────────────────────
-async function fetchAndUpdate() {
-    if (!window.dashboardRunning) return;
-
-    const data = await window.API.getData();
-    processData(data);
-    pushChart();
+function triggerDownload(blob, filename) {
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href     = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
 }
 
-// ── Tabel refresh (lebih jarang) ──────────────────────────────────────────────
-async function fetchAndUpdateTable() {
-    if (!window.dashboardRunning) return;
-    const data = await window.API.getData();
-    updateTable(data);
-}
+// ════════════════════════════════════════════════════════════════════
+// START / STOP BUTTON
+// ════════════════════════════════════════════════════════════════════
+let isRunning = false;
 
-// ── Toggle START/STOP ─────────────────────────────────────────────────────────
 async function toggleStartStop() {
-    if (window._toggleBusy) return;
-    window._toggleBusy = true;
-
-    const btn    = document.getElementById('btn-start-stop');
-    const action = window.dashboardRunning ? 'stop' : 'start';
-    if (btn) btn.disabled = true;
+    const btn   = document.getElementById('btn-start-stop');
+    const icon  = document.getElementById('icon-start-stop');
+    const label = document.getElementById('label-start-stop');
+    if (!btn) return;
 
     try {
-        const result = await window.API.postControl(action);
-        if (result.ok) {
-            window.dashboardRunning = result.running;
-            updateUI();
-            if (!result.running) {
-                setBubble(null, null, null);
-                setGaugeStop();
-            }
+        const action = isRunning ? 'stop' : 'start';
+        const res    = await API.postControl(action);
+        if (!res.ok) return;
+
+        isRunning = res.running;
+        updateStartStopUI(isRunning);
+
+        if (!isRunning) {
+            // Reset chart visual saat stop
+            pushChartPoint(null);
         }
     } catch (err) {
-        console.error('[toggleStartStop]', err.message);
-    } finally {
-        window._toggleBusy = false;
-        if (btn) btn.disabled = false;
+        console.error('[CTRL] toggleStartStop error:', err.message);
     }
 }
-window.toggleStartStop = toggleStartStop;
 
-// ── Backend URL (ngrok) ───────────────────────────────────────────────────────
-function simpanBackendUrl() {
-    const url    = document.getElementById('input-backend-url').value.trim();
-    const status = document.getElementById('ngrok-status');
-    if (url === '') {
-        localStorage.removeItem('backendUrl');
-        if (status) status.textContent = '✓ Dihapus — pakai localhost';
+function updateStartStopUI(running) {
+    const btn   = document.getElementById('btn-start-stop');
+    const icon  = document.getElementById('icon-start-stop');
+    const label = document.getElementById('label-start-stop');
+    if (!btn) return;
+
+    if (running) {
+        btn.className    = 'btn-start-stop running';
+        label.textContent = 'STOP';
+        icon.innerHTML   = '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>';
     } else {
-        localStorage.setItem('backendUrl', url);
-        if (status) status.textContent = '✓ Tersimpan: ' + url;
+        btn.className    = 'btn-start-stop stopped';
+        label.textContent = 'START';
+        icon.innerHTML   = '<polygon points="5,3 19,12 5,21"/>';
     }
-    if (status) status.style.color = '#22c55e';
-    setTimeout(() => {
-        const panel = document.getElementById('ngrok-panel');
-        if (panel) panel.classList.remove('open');
-        if (status) status.style.color = '#555';
-    }, 1500);
 }
-window.simpanBackendUrl = simpanBackendUrl;
 
-function toggleNgrokPanel() {
-    const panel = document.getElementById('ngrok-panel');
-    if (panel) panel.classList.toggle('open');
+// ════════════════════════════════════════════════════════════════════
+// STATE BADGE — warna sesuai getStateStr() Arduino
+// ════════════════════════════════════════════════════════════════════
+const STATE_CONFIG = {
+    'SENSOR_FAILSAFE': { label: 'SENSOR FAILSAFE', cls: 'state-failsafe' },
+    'EMERGENCY':       { label: 'EMERGENCY',        cls: 'state-emergency' },
+    'SENSOR_ERR':      { label: 'SENSOR ERROR',     cls: 'state-error' },
+    'STARTUP':         { label: 'STARTUP',           cls: 'state-startup' },
+    'MANUAL':          { label: 'MANUAL',            cls: 'state-manual' },
+    'COOLING':         { label: 'COOLING',           cls: 'state-cooling' },
+    'STABLE':          { label: 'STABLE',            cls: 'state-stable' },
+    'HEATING_MILD':    { label: 'HEATING MILD',      cls: 'state-heating-mild' },
+    'HEATING_STRONG':  { label: 'HEATING STRONG',    cls: 'state-heating-strong' },
+};
+
+function renderState(state) {
+    const el  = document.getElementById('act-state');
+    if (!el) return;
+    const cfg = STATE_CONFIG[state] || { label: state || '--', cls: 'state-unknown' };
+    el.textContent = cfg.label;
+    el.className   = `actuator-value ${cfg.cls}`;
 }
-window.toggleNgrokPanel = toggleNgrokPanel;
 
-function cekFullData() {
-    window.open(
-        'https://docs.google.com/spreadsheets/d/1KZvujEP07_rRav0wnBQSpgVL6D_3RHW-PgRhf80h_kI/edit?usp=sharing',
-        '_blank'
+// ════════════════════════════════════════════════════════════════════
+// UPDATE UI — sesuai field yang dikirim Arduino v7
+// ════════════════════════════════════════════════════════════════════
+function updateDashboard(d) {
+    if (!d) return;
+
+    // ── Suhu & Humidity ───────────────────────────────────────
+    setEl('bubble-suhu', d.suhu != null ? d.suhu.toFixed(1) : '--.-');
+    setEl('bubble-hum',  d.humi != null ? d.humi.toFixed(1) : '--.-');
+
+    // Chart: satu dataset suhu DHT22
+    window.pushChartPoint(d.suhu ?? null);
+
+    // ── Aktuator ──────────────────────────────────────────────
+    setActuator('act-lampu12', d.lampu12);
+    setActuator('act-lampu3',  d.lampu3);
+    setActuator('act-kipas',   d.kipas);
+    setActuator('act-motor',   d.motor, true);
+
+    // ── Mode ──────────────────────────────────────────────────
+    setEl('act-mode-lampu', d.modeLampu || '--');
+    setEl('act-mode-kipas', d.modeKipas || '--');
+
+    // ── State ─────────────────────────────────────────────────
+    renderState(d.state);
+
+    // ── Flag status ───────────────────────────────────────────
+    setFlagEl('flag-emergency',  d.emergency,      'EMERGENCY',       'flag-danger');
+    setFlagEl('flag-sensor-err', d.sensorErr,      'SENSOR ERROR',    'flag-warn');
+    setFlagEl('flag-failsafe',   d.sensorFailsafe, 'FAILSAFE AKTIF',  'flag-danger');
+    setFlagEl('flag-rtc',        d.rtcOK,          'RTC SYNC',        'flag-ok', 'RTC MILLIS', 'flag-off');
+
+    // ── Waktu terakhir data ───────────────────────────────────
+    setEl('last-update', d.waktu || '--');
+}
+
+function setEl(id, val) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val;
+}
+
+function setActuator(id, val, isMotor = false) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const v = (val || '').toUpperCase();
+    if (isMotor) {
+        el.textContent = v === 'AKTIF' ? 'AKTIF' : 'IDLE';
+        el.className   = `actuator-value ${v === 'AKTIF' ? 'on' : 'off'}`;
+    } else {
+        el.textContent = v === 'ON' ? 'ON' : 'OFF';
+        el.className   = `actuator-value ${v === 'ON' ? 'on' : 'off'}`;
+    }
+}
+
+function setFlagEl(id, active, labelOn, classOn, labelOff = '', classOff = 'flag-off') {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (active) {
+        el.textContent = labelOn;
+        el.className   = `flag-badge ${classOn}`;
+    } else {
+        el.textContent = labelOff || '';
+        el.className   = `flag-badge ${classOff}`;
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+// TABEL DATA LOGGING
+// ════════════════════════════════════════════════════════════════════
+async function fetchTableData() {
+    const dateEl = document.getElementById('filter-date');
+    const hourEl = document.getElementById('filter-hour');
+    const date   = dateEl ? dateEl.value : '';
+    const hour   = hourEl ? hourEl.value : '';
+
+    const data = await API.fetchDataFiltered(
+        date || undefined,
+        hour !== '' ? hour : undefined
     );
+    renderTable(data);
 }
-window.cekFullData = cekFullData;
 
-// ── Init ──────────────────────────────────────────────────────────────────────
-window.addEventListener('load', function() {
-    // Muat URL yang tersimpan
-    const saved = localStorage.getItem('backendUrl');
-    if (saved) {
-        const input = document.getElementById('input-backend-url');
-        const ngrokStatus = document.getElementById('ngrok-status');
-        if (input) input.value = saved;
-        if (ngrokStatus) ngrokStatus.textContent = 'URL aktif: ' + saved;
+function renderTable(data) {
+    const tbody = document.getElementById('data-container');
+    if (!tbody) return;
+
+    if (!data || data.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="8" class="td-empty">
+            Belum ada data<br>
+            <small>Pastikan ESP32 & server.js berjalan</small>
+        </td></tr>`;
+        return;
     }
 
-    updateUI();
+    const MAX_ROWS = 100;
+    const rows = data.slice(0, MAX_ROWS);
 
-    // Kick off polling
-    pollStatus();
-    setInterval(pollStatus, STATUS_INTERVAL);
+    tbody.innerHTML = rows.map(d => {
+        const state   = d.state || '';
+        const cfg     = STATE_CONFIG[state] || { label: state, cls: 'state-unknown' };
+        const errFlag = (d.emergency || d.sensorErr || d.sensorFailsafe)
+            ? '<span class="tbl-flag danger">!</span>' : '';
 
-    // Chart + data: tiap 5 detik
-    fetchAndUpdate();
-    setInterval(fetchAndUpdate, CHART_INTERVAL);
+        return `<tr>
+            <td class="td-waktu">${d.waktu || '--'}</td>
+            <td class="td-num">${d.suhu != null ? Number(d.suhu).toFixed(2) : '--'} °C</td>
+            <td class="td-num">${d.humi != null ? Number(d.humi).toFixed(1) : '--'} %</td>
+            <td><span class="act-pill ${(d.lampu12||'').toUpperCase() === 'ON' ? 'on' : 'off'}">${d.lampu12 || '--'}</span></td>
+            <td><span class="act-pill ${(d.lampu3||'').toUpperCase()  === 'ON' ? 'on' : 'off'}">${d.lampu3  || '--'}</span></td>
+            <td><span class="act-pill ${(d.kipas||'').toUpperCase()   === 'ON' ? 'on' : 'off'}">${d.kipas   || '--'}</span></td>
+            <td><span class="act-pill ${(d.motor||'').toUpperCase()   === 'AKTIF' ? 'on' : 'off'}">${d.motor || '--'}</span></td>
+            <td><span class="state-pill ${cfg.cls}">${cfg.label}${errFlag}</span></td>
+        </tr>`;
+    }).join('');
+}
 
-    // Tabel: tiap 15 detik
-    fetchAndUpdateTable();
-    setInterval(fetchAndUpdateTable, TABLE_INTERVAL);
-});
+// ════════════════════════════════════════════════════════════════════
+// MAIN POLLING LOOP — interval 5 detik untuk chart & bubble
+// ════════════════════════════════════════════════════════════════════
+let espWasOnline = null;
+let pulseOn = true;
+
+async function pollSensor() {
+    // Status server
+    const status = await API.fetchStatus();
+    if (status) {
+        isRunning = status.running;
+        updateStartStopUI(status.running);
+
+        const pulse = document.getElementById('pulse-icon');
+        if (pulse) {
+            if (status.espOnline) {
+                pulse.className = 'pulse-icon online';
+                pulse.title = 'ESP32 Online';
+            } else {
+                pulse.className = 'pulse-icon offline';
+                pulse.title = 'ESP32 Offline';
+            }
+        }
+
+        // ESP reconnect: update chart
+        if (espWasOnline === false && status.espOnline) {
+            console.log('[ESP] Kembali online');
+        }
+        espWasOnline = status.espOnline;
+    }
+
+    // Data sensor terbaru
+    const data = await API.getData();
+    if (data && data.length > 0) {
+        updateDashboard(data[0]);   // data[0] = entry terbaru
+    } else if (!status?.espOnline) {
+        // ESP offline — putus garis chart
+        window.pushChartPoint(null);
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════
+// INISIALISASI
+// ════════════════════════════════════════════════════════════════════
+(async function init() {
+    // Poll sensor tiap 5 detik (sesuai interval MQTT Arduino)
+    await pollSensor();
+    setInterval(pollSensor, 5000);
+
+    // Poll tabel dengan interval yang bisa dikonfigurasi
+    await fetchTableData();
+    tableIntervalId = setInterval(fetchTableData, tableIntervalSec * 1000);
+})();
+
+// Expose untuk HTML inline handlers
+window.toggleSettingsPanel = toggleSettingsPanel;
+window.simpanServerUrl     = simpanServerUrl;
+window.applyTableInterval  = applyTableInterval;
+window.toggleStartStop     = toggleStartStop;
+window.downloadData        = downloadData;

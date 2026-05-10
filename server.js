@@ -1,22 +1,23 @@
 /**
- * server.js — Backend Inkubator Telur v6 (Railway Edition)
+ * server.js — Backend Inkubator Telur v7
  *
- * Perbedaan dari versi lokal:
- *   - MQTT broker: HiveMQ Cloud (TLS 8883) bukan localhost:1883
- *   - Port diambil dari env PORT (Railway set otomatis)
- *   - Endpoint tambahan: POST /api/push — ESP32 bisa kirim data via HTTP langsung
- *   - Semua credential via Environment Variables Railway (tidak hardcode)
+ * Sinkronisasi dengan Arduino inkubator_v7.ino:
+ *   - Payload: suhu (DHT22), humi, lampu12, lampu3, kipas, motor,
+ *              modeLampu, modeKipas, state, emergency, sensorErr,
+ *              sensorFailsafe, rtcOK
+ *   - TIDAK ADA: dht11, tmp36, lm35, mq2 — dihapus sesuai Arduino
+ *   - Tidak ada referensi ngrok
  *
- * Environment Variables yang harus diset di Railway Dashboard → Variables:
- *   MQTT_HOST   → host HiveMQ Cloud, contoh: xxxx.s1.eu.hivemq.cloud
+ * Environment Variables:
+ *   MQTT_HOST   → host HiveMQ Cloud
  *   MQTT_USER   → username HiveMQ
  *   MQTT_PASS   → password HiveMQ
- *   MQTT_TOPIC  → topic ESP32 (default: inkubator/sensor)
- *   PORT        → diset OTOMATIS oleh Railway, jangan diisi manual
+ *   MQTT_TOPIC  → topic sensor (default: inkubator/sensor)
+ *   PORT        → diset otomatis oleh Railway/Render
  *
  * Alur data:
- *   ESP32 → MQTT HiveMQ Cloud → Railway (MQTT subscriber) → /api/data → Website
- *   ESP32 → HTTP POST /api/push → Railway → /api/data → Website (alternatif)
+ *   ESP32 → MQTT (inkubator/sensor) → server → /api/data → Website
+ *   ESP32 → HTTP POST /api/push     → server → /api/data (alternatif)
  */
 
 const mqtt    = require('mqtt');
@@ -26,7 +27,6 @@ const cors    = require('cors');
 const app = express();
 app.use(cors());
 app.use(express.json());
-
 app.use(express.static(__dirname));
 app.get('/', (_req, res) => res.sendFile(__dirname + '/index.html'));
 
@@ -34,7 +34,7 @@ app.get('/', (_req, res) => res.sendFile(__dirname + '/index.html'));
 // 1. PENYIMPANAN IN-MEMORY
 // ════════════════════════════════════════════════════════════════════
 let sensorDataList = [];
-const MAKS_DATA    = 100;
+const MAKS_DATA    = 500;
 
 function parseNum(v) {
     const n = Number(v);
@@ -47,7 +47,7 @@ let slotTerakhir = null;
 // 2. STATE START/STOP + DETEKSI ESP DISCONNECT
 // ════════════════════════════════════════════════════════════════════
 let waktuDataTerakhir = null;
-const TIMEOUT_ESP_MS  = 8000;
+const TIMEOUT_ESP_MS  = 8000;   // >15 detik interval sensor Arduino
 let statusRunning     = true;
 let stopOlehUser      = false;
 
@@ -65,7 +65,8 @@ setInterval(() => {
 }, 3000);
 
 // ════════════════════════════════════════════════════════════════════
-// 3. PROSES DATA (dipakai oleh MQTT dan HTTP POST)
+// 3. PROSES DATA — hanya field yang dikirim Arduino publishSensor()
+//    Ref: inkubator_v7.ino baris 1036-1058
 // ════════════════════════════════════════════════════════════════════
 function prosesData(raw) {
     waktuDataTerakhir = Date.now();
@@ -75,9 +76,9 @@ function prosesData(raw) {
         statusRunning = true;
     }
 
-    // Throttle: 1 slot per 5 detik
-    const now       = new Date();
-    const slot      = Math.floor(now.getUTCSeconds() / 5) * 5;
+    // Throttle: 1 slot per 15 detik (sesuai INTERVAL_SENSOR_MS Arduino)
+    const now  = new Date();
+    const slot = Math.floor(now.getUTCSeconds() / 15) * 15;
     now.setUTCSeconds(slot, 0);
     const kunci = now.toISOString();
 
@@ -89,21 +90,27 @@ function prosesData(raw) {
         return null;
     }
 
+    // Field sesuai publishSensor() di Arduino v7:
+    //   waktu, suhu, humi, lampu12, lampu3, kipas, motor,
+    //   modeLampu, modeKipas, state, emergency, sensorErr,
+    //   sensorFailsafe, rtcOK
     const payload = {
-        dht11:    parseNum(raw.dht11    ?? raw.suhu        ?? raw.temperature),
-        tmp36:    parseNum(raw.lm35     ?? raw.tmp36),
-        mq2:      parseNum(raw.mq2),
-        humidity: parseNum(raw.humidity ?? raw.humi        ?? raw.hum ?? raw.kelembapan),
-        waktu:    kunci,
-        lampu12:   raw.lampu12   ?? 'OFF',
-        lampu3:    raw.lampu3    ?? 'OFF',
-        kipas:     raw.kipas     ?? 'OFF',
-        motor:     raw.motor     ?? 'IDLE',
-        modeLampu: raw.modeLampu ?? 'AUTO',
-        modeKipas: raw.modeKipas ?? 'AUTO',
-        state:     raw.state     ?? '',
-        emergency: raw.emergency ?? false,
-        sensorErr: raw.sensorErr ?? false,
+        waktu:         raw.waktu      || kunci,
+        suhu:          parseNum(raw.suhu),
+        humi:          parseNum(raw.humi),
+        lampu12:       raw.lampu12       || 'OFF',
+        lampu3:        raw.lampu3        || 'OFF',
+        kipas:         raw.kipas         || 'OFF',
+        motor:         raw.motor         || 'IDLE',
+        modeLampu:     raw.modeLampu     || 'AUTO',
+        modeKipas:     raw.modeKipas     || 'AUTO',
+        state:         raw.state         || 'STARTUP',
+        emergency:     raw.emergency     ?? false,
+        sensorErr:     raw.sensorErr     ?? false,
+        sensorFailsafe: raw.sensorFailsafe ?? false,
+        rtcOK:         raw.rtcOK         ?? false,
+        // Waktu server untuk filter tabel (ISO string)
+        _ts:           kunci,
     };
 
     sensorDataList.unshift(payload);
@@ -111,23 +118,27 @@ function prosesData(raw) {
         sensorDataList = sensorDataList.slice(0, MAKS_DATA);
 
     console.log(
-        `💾 DHT:${payload.dht11} HUM:${payload.humidity}% ` +
-        `TMP36:${payload.tmp36} MQ2:${payload.mq2} State:${payload.state}`
+        `💾 Suhu:${payload.suhu}°C Humi:${payload.humi}% ` +
+        `L12:${payload.lampu12} L3:${payload.lampu3} ` +
+        `Kipas:${payload.kipas} Motor:${payload.motor} ` +
+        `State:${payload.state}`
     );
 
     return payload;
 }
 
 // ════════════════════════════════════════════════════════════════════
-// 4. REST ENDPOINTS (sama persis dengan versi lokal)
+// 4. REST ENDPOINTS
 // ════════════════════════════════════════════════════════════════════
 
+// Status server + ESP
 app.get('/api/status', (_req, res) => res.json({
     running:    statusRunning,
     espOnline:  espOnline(),
     lastDataAt: waktuDataTerakhir
 }));
 
+// START / STOP dashboard
 app.post('/api/control', (req, res) => {
     const { action } = req.body;
     if (action === 'start') {
@@ -143,17 +154,24 @@ app.post('/api/control', (req, res) => {
     res.status(400).json({ ok: false, message: 'Action tidak dikenal.' });
 });
 
-app.get('/api/data', (_req, res) => res.json(sensorDataList));
+// GET /api/data?date=YYYY-MM-DD&hour=HH  (filter opsional untuk download)
+app.get('/api/data', (req, res) => {
+    let data = sensorDataList;
+    const { date, hour } = req.query;
+    if (date) {
+        data = data.filter(d => (d._ts || '').startsWith(date));
+    }
+    if (hour !== undefined && hour !== '') {
+        const h = parseInt(hour, 10);
+        data = data.filter(d => {
+            const dh = new Date(d._ts || 0).getUTCHours();
+            return dh === h;
+        });
+    }
+    res.json(data);
+});
 
-/**
- * POST /api/push
- * Endpoint alternatif: ESP32 kirim data langsung via HTTP POST
- * (tanpa MQTT). Gunakan ini jika ESP32 tidak bisa pakai HiveMQ.
- *
- * Body JSON:
- *   { dht11, tmp36, mq2, humidity, lampu12, lampu3, kipas, motor,
- *     modeLampu, modeKipas, state, emergency, sensorErr }
- */
+// POST /api/push — ESP32 HTTP alternatif tanpa MQTT
 app.post('/api/push', (req, res) => {
     try {
         const saved = prosesData(req.body);
@@ -165,8 +183,7 @@ app.post('/api/push', (req, res) => {
 });
 
 // ════════════════════════════════════════════════════════════════════
-// 5. MQTT — HiveMQ Cloud (TLS)
-//    Aktif hanya jika env MQTT_HOST, MQTT_USER, MQTT_PASS tersedia.
+// 5. MQTT — HiveMQ Cloud (TLS) — subscribe inkubator/sensor
 // ════════════════════════════════════════════════════════════════════
 const MQTT_HOST  = process.env.MQTT_HOST;
 const MQTT_USER  = process.env.MQTT_USER;
@@ -197,7 +214,6 @@ if (MQTT_HOST && MQTT_USER && MQTT_PASS) {
     mqttClient.on('error',     err => console.error('❌ MQTT error:', err.message));
     mqttClient.on('offline',   ()  => console.warn('⚠️  MQTT offline'));
     mqttClient.on('reconnect', ()  => console.log('🔄 MQTT reconnecting...'));
-
 } else {
     console.warn(
         '⚠️  MQTT tidak dikonfigurasi (env MQTT_HOST/USER/PASS kosong).\n' +
