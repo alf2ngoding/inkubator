@@ -3,279 +3,483 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Inkubator Monitoring — IoT Dashboard</title>
-    <link rel="stylesheet" href="style.css">
+    <title>IoT Dashboard Monitoring</title>
+    
+    <link rel="stylesheet" href="tampilan.css">
+    <link rel="stylesheet" href="indikator.css">
+    <link rel="stylesheet" href="chart.css">
+    <link rel="stylesheet" href="control.css">
+    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Socket.IO client — loaded dari server (graceful fallback jika tidak tersedia) -->
+    <script>
+        // Coba load socket.io dari server, fallback gracefully
+        (function() {
+            var script = document.createElement('script');
+            var base = (function() {
+                var s = localStorage.getItem('backendUrl');
+                return (s && s.trim()) ? s.replace(/\/$/, '') : '';
+            })();
+            script.src = base + '/socket.io/socket.io.js';
+            script.onerror = function() { window._socketIoFailed = true; };
+            document.head.appendChild(script);
+        })();
+    </script>
+
+    <!-- ═══════════════════════════════════════════════════════════════════
+         INISIALISASI STATE GLOBAL — DI <HEAD> SEBELUM SEMUA SCRIPT LAIN
+         Ini wajib agar window.getApiUrl tersedia saat toggleStartStop() dipanggil.
+    ═══════════════════════════════════════════════════════════════════ -->
+    <script>
+        window.dashboardRunning   = false;
+        window.espSedangOnline    = false;
+        window.lastSensorData     = null;
+        window.lastSensorDataTime = 0;
+
+        window.getApiUrl = function(path) {
+            const saved = localStorage.getItem('backendUrl');
+            return (saved && saved.trim()) ? saved.replace(/\/$/, '') + path : path;
+        };
+
+        window._toggleBusy = false;
+    </script>
+
+    <style>
+        .navbar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            z-index: 1000;
+            padding: 20px 50px;
+            background: rgba(0, 0, 0, 0.2);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.15);
+            display: flex;
+            justify-content: center;
+        }
+
+        .nav-content {
+            width: 100%;
+            max-width: 1300px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .nav-left { display: flex; align-items: center; }
+        .nav-title { font-size: 1.4rem; font-weight: 700; letter-spacing: 2px; color: #fff; margin: 0; }
+
+        .nav-right { display: flex; align-items: center; gap: 20px; }
+        .nav-time-wrapper { display: flex; align-items: center; gap: 12px; }
+
+        /* Pulse icon: merah sampai backend konfirmasi ESP online */
+        .pulse-icon {
+            width: 10px;
+            height: 10px;
+            background-color: #ef4444;
+            border-radius: 50%;
+            box-shadow: 0 0 10px #ef4444;
+            display: inline-block;
+            transition: background-color 0.4s ease, box-shadow 0.4s ease;
+        }
+
+        .nav-waktu { font-size: 1.3rem; font-weight: bold; color: #fff; letter-spacing: 2px; }
+        .nav-divider { height: 30px; width: 1px; background-color: rgba(255, 255, 255, 0.2); }
+
+        .btn-check-data {
+            background: transparent;
+            border: 1px solid #fff;
+            color: #fff;
+            padding: 8px 16px;
+            font-size: 11px;
+            font-weight: bold;
+            font-family: 'Space Mono', monospace;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border-radius: 4px;
+            transition: all 0.3s ease;
+        }
+        .btn-check-data:hover { background: #fff; color: #000; }
+
+        body { padding-top: 100px; }
+
+        /* dashboardRunning=true → label STOP → border MERAH */
+        .btn-start-stop {
+            background: transparent;
+            border: 1px solid #ef4444;
+            color: #ef4444;
+            padding: 8px 16px;
+            font-size: 11px;
+            font-weight: bold;
+            font-family: 'Space Mono', monospace;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border-radius: 4px;
+            transition: all 0.3s ease;
+        }
+        .btn-start-stop:hover:not(:disabled) { background: #ef4444; color: #fff; }
+
+        /* dashboardRunning=false → label START → border HIJAU */
+        .btn-start-stop.stopped {
+            border-color: #22c55e;
+            color: #22c55e;
+        }
+        .btn-start-stop.stopped:hover:not(:disabled) { background: #22c55e; color: #000; }
+
+        .btn-start-stop:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        @media (max-width: 768px) {
+            .navbar { padding: 14px 20px; }
+            .nav-title { font-size: 1rem; letter-spacing: 1px; }
+            .nav-waktu { font-size: 1rem; letter-spacing: 1px; }
+            .btn-check-data { padding: 6px 12px; font-size: 10px; }
+            .btn-start-stop { padding: 6px 12px; font-size: 10px; }
+            body { padding-top: 80px; }
+        }
+
+        @media (max-width: 540px) {
+            .navbar { padding: 10px 14px; }
+            .nav-content { flex-direction: column; align-items: center; gap: 8px; }
+            .nav-left { justify-content: center; }
+            .nav-title { font-size: 0.8rem; letter-spacing: 0.5px; text-align: center; }
+            .nav-right { gap: 10px; justify-content: center; flex-wrap: wrap; }
+            .nav-waktu { font-size: 0.9rem; }
+            .nav-divider { display: none; }
+            .btn-check-data { font-size: 9px; padding: 5px 10px; }
+            .btn-start-stop { font-size: 9px; padding: 5px 10px; }
+            body { padding-top: 120px; }
+        }
+
+        @media (max-width: 360px) {
+            .navbar { padding: 8px 10px; }
+            .nav-title { font-size: 0.7rem; letter-spacing: 0; }
+            .nav-waktu { font-size: 0.8rem; letter-spacing: 1px; }
+            .nav-right { gap: 6px; }
+            .btn-check-data { font-size: 8px; padding: 4px 8px; }
+            .btn-start-stop { font-size: 8px; padding: 4px 8px; }
+            body { padding-top: 130px; }
+        }
+
+        /* ── Aktuator grid (v7) ── */
+        .aktuator-grid {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin-top: 20px;
+            margin-bottom: 20px;
+        }
+        .akt-item {
+            background: rgba(255,255,255,0.03);
+            border: 1px solid rgba(255,255,255,0.1);
+            border-radius: 8px;
+            padding: 10px 16px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 6px;
+            min-width: 100px;
+            flex: 1 1 90px;
+        }
+        .akt-label {
+            font-size: 10px;
+            letter-spacing: 1.5px;
+            color: #888;
+            text-transform: uppercase;
+        }
+        .akt-badge {
+            font-size: 13px;
+            font-weight: bold;
+            letter-spacing: 1px;
+            padding: 4px 10px;
+            border-radius: 4px;
+        }
+        .akt-badge.on  { color: #22c55e; border: 1px solid #22c55e33; background: #22c55e10; }
+        .akt-badge.off { color: #555; border: 1px solid #33333388; background: transparent; }
+        .akt-badge.aktif { color: #f97316; border: 1px solid #f9731633; background: #f9731610; }
+        .akt-badge.mode { color: #3b82f6; border: 1px solid #3b82f633; background: #3b82f610; }
+        .akt-badge.manual { color: #eab308; border: 1px solid #eab30833; background: #eab30810; }
+
+        /* State row */
+        .state-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+        .state-label { font-size: 11px; letter-spacing: 2px; color: #666; text-transform: uppercase; }
+        .state-badge {
+            font-size: 12px;
+            font-weight: bold;
+            letter-spacing: 1px;
+            padding: 5px 14px;
+            border-radius: 4px;
+            border: 1px solid #2a2a2a;
+            color: #8a9099;
+            background: #1a1a1a;
+        }
+
+        /* Flag row */
+        .flags-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+        .flag {
+            font-size: 10px;
+            font-weight: bold;
+            letter-spacing: 1px;
+            padding: 4px 10px;
+            border-radius: 3px;
+            text-transform: uppercase;
+        }
+        .flag.on  { color: #ef4444; border: 1px solid #ef444433; background: #ef444410; }
+        .flag.off { color: #333; border: 1px solid #22222288; background: transparent; }
+        /* rtcOK: on = hijau */
+        .flag.rtc-on  { color: #22c55e; border: 1px solid #22c55e33; background: #22c55e10; }
+    </style>
 </head>
 <body>
 
-<!-- ═══════════════════════════════════════════════════
-     NAVBAR
-════════════════════════════════════════════════════ -->
-<nav class="navbar">
-    <div class="nav-content">
-
-        <div class="nav-left">
-            <div class="nav-logo">
-                <svg viewBox="0 0 24 24">
-                    <path d="M12 2L2 7l10 5 10-5-10-5z"/>
-                    <path d="M2 17l10 5 10-5"/>
-                    <path d="M2 12l10 5 10-5"/>
-                </svg>
+    <nav class="navbar" id="myNavbar">
+        <div class="nav-content">
+            <div class="nav-left">
+                <h1 class="nav-title">IOT DASHBOARD MONITORING</h1>
             </div>
-            <span class="nav-title">Inkubator Telur — IoT Dashboard v7</span>
-        </div>
+            <div class="nav-right">
+                <div class="nav-time-wrapper">
+                    <span class="pulse-icon" id="pulse-icon"></span>
+                    <span class="nav-waktu" id="realtime-clock">Memuat...</span>
+                </div>
+                <div class="nav-divider"></div>
 
-        <div class="nav-right">
-            <!-- Pulse + jam -->
-            <div class="nav-time-wrapper">
-                <span class="pulse-icon" id="pulse-icon" title="ESP32 Status"></span>
-                <span class="nav-waktu" id="realtime-clock">--:--:--</span>
+                <button class="btn-start-stop stopped" id="btn-start-stop" onclick="toggleStartStop()">
+                    <svg id="icon-start-stop" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                        <polygon points="5,3 19,12 5,21"></polygon>
+                    </svg>
+                    <span id="label-start-stop">START</span>
+                </button>
+
+                <div class="nav-divider"></div>
+                <button onclick="document.getElementById('ngrok-panel').classList.toggle('open')" style="
+                    background:transparent; border:1px solid rgba(255,255,255,0.2);
+                    color:rgba(255,255,255,0.5); padding:7px 10px; border-radius:4px;
+                    cursor:pointer; font-size:14px; font-family:'Space Mono',monospace;
+                    transition:all 0.3s;
+                " onmouseover="this.style.color='#fff';this.style.borderColor='#fff'"
+                   onmouseout="this.style.color='rgba(255,255,255,0.5)';this.style.borderColor='rgba(255,255,255,0.2)'">⚙</button>
+
+                <button class="btn-check-data" onclick="cekFullData()">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                    </svg>
+                    CHECK FULL DATA
+                </button>
             </div>
-
-            <div class="nav-divider"></div>
-
-            <!-- START / STOP -->
-            <button class="btn-start-stop stopped" id="btn-start-stop" onclick="toggleStartStop()">
-                <svg id="icon-start-stop" width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
-                    <polygon points="5,3 19,12 5,21"/>
-                </svg>
-                <span id="label-start-stop">START</span>
-            </button>
-
-            <div class="nav-divider"></div>
-
-            <!-- Settings -->
-            <button class="btn-nav" onclick="toggleSettingsPanel()">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="12" cy="12" r="3"/>
-                    <path d="M19.07 4.93A10 10 0 0 0 4.93 19.07M12 2v2M12 20v2M2 12h2M20 12h2"/>
-                </svg>
-                Settings
-            </button>
         </div>
+    </nav>
 
+    <!-- Panel backend URL -->
+    <div id="ngrok-panel" style="
+        display:none; position:fixed; top:72px; right:20px; z-index:2000;
+        background:#0d0d0d; border:1px solid #2a2a2a; border-radius:10px;
+        padding:16px 18px; width:min(340px, calc(100vw - 32px)); box-shadow:0 8px 32px rgba(0,0,0,0.6);
+        font-family:'Space Mono',monospace;
+    ">
+        <div style="font-size:10px; color:#555; margin-bottom:8px; letter-spacing:1px;">
+            BACKEND URL — kosongkan untuk localhost
+        </div>
+        <div style="display:flex; gap:8px;">
+            <input id="input-backend-url" type="text" placeholder="https://xxxx.railway.app"
+                autocomplete="off" spellcheck="false" style="
+                flex:1; padding:7px 10px; border-radius:5px; border:1px solid #2a2a2a;
+                background:#1a1a1a; color:#ccc; font-family:'Space Mono',monospace;
+                font-size:11px; outline:none;
+            "/>
+            <button onclick="simpanBackendUrl()" style="
+                padding:7px 12px; border-radius:5px; border:1px solid #3b82f6;
+                background:transparent; color:#3b82f6; font-family:'Space Mono',monospace;
+                font-size:10px; cursor:pointer;
+            ">Simpan</button>
+        </div>
+        <div id="ngrok-status" style="margin-top:8px; font-size:10px; color:#555;"></div>
     </div>
-</nav>
+    <style>
+        #ngrok-panel.open { display:block !important; }
+    </style>
 
-<!-- ═══════════════════════════════════════════════════
-     SETTINGS PANEL
-════════════════════════════════════════════════════ -->
-<div id="settings-panel">
+    <div class="container-utama">
 
-    <!-- Server URL -->
-    <div class="panel-section">
-        <div class="panel-label">Server URL (kosong = localhost)</div>
-        <div class="panel-row">
-            <input id="input-backend-url" class="panel-input" type="text"
-                   placeholder="https://your-server.railway.app"
-                   autocomplete="off" spellcheck="false">
-            <button class="btn-panel" onclick="simpanServerUrl()">Simpan</button>
-        </div>
-        <div id="server-url-status" class="panel-status"></div>
-    </div>
+        <!-- ══ TEMPERATURE CHART ══════════════════════════════════════ -->
+        <div class="dashboard-container">
+          <div class="header-chart">
+            <h2 style="
+            display: flex;
+            align-items: baseline;
+            gap: 15px;
+            font-size: clamp(1.4rem, 5vw, 3.5rem);
+            font-weight: bold;
+            letter-spacing: 3px;
+            margin-bottom: 20px;
+            line-height: 1;
+            flex-wrap: wrap;
+        ">
+            <span>TEMPERATURE CHART</span>
+            <span class="sub-text" style="
+                font-size: clamp(0.75rem, 2vw, 1.3rem);
+                color: #888;
+                letter-spacing: 1px;
+                font-weight: normal;
+            ">PER SECOND</span>
+        </h2>
+          </div>
 
-    <!-- Interval Tabel -->
-    <div class="panel-section">
-        <div class="panel-label">Interval Refresh Tabel</div>
-        <div class="panel-row">
-            <input id="input-interval" class="panel-input" type="number"
-                   placeholder="15" min="15" value="15" style="width:72px">
-            <span class="panel-status" style="margin:0">detik</span>
-            <button class="btn-panel" onclick="applyTableInterval()">Terapkan</button>
-        </div>
-        <div class="interval-hint">Minimal 15 detik · default 15s</div>
-        <div id="interval-current" class="panel-status" style="margin-top:4px">Interval aktif: 15s</div>
-    </div>
-
-</div>
-
-
-<!-- ═══════════════════════════════════════════════════
-     KONTEN UTAMA
-════════════════════════════════════════════════════ -->
-<div class="container-utama">
-
-    <!-- ── CARD: SENSOR + CHART ─────────────────────────── -->
-    <div class="card">
-        <div class="section-header">
-            <span class="section-title">Sensor DHT22</span>
-            <span class="section-sub">Suhu & Kelembapan · Update 15 detik</span>
-        </div>
-
-        <!-- Chart suhu -->
-        <div class="chart-wrapper">
+          <div class="chart-wrapper">
             <canvas id="tempChart"></canvas>
+          </div>
+
+          <!-- Legend — v7: hanya satu sensor DHT11 -->
+          <div class="legend-container">
+            <div class="legend-item">
+              <span class="dot dht11" style="background-color: #a855f7;"></span> DHT11 SUHU
+            </div>
+          </div>
+
+          <!-- Bubble: suhu + humidity (v7: field suhu & humi dari DHT11) -->
+          <div class="bubble-container">
+              <div class="bubble-box">
+                  <span class="bubble-label" style="color: #a855f7;">SUHU DHT11</span>
+                  <div>
+                      <span id="bubble-dht" class="bubble-value">--.-</span>
+                      <span class="bubble-unit">°C</span>
+                  </div>
+              </div>
+
+              <div class="bubble-box">
+                  <span class="bubble-label" style="color: #10b981;">HUMIDITY</span>
+                  <div>
+                      <span id="bubble-hum" class="bubble-value">--.-</span>
+                      <span class="bubble-unit">%</span>
+                  </div>
+              </div>
+          </div>
         </div>
 
-        <!-- Bubble: Suhu + Humidity -->
-        <div class="bubble-container">
-            <div class="bubble-box">
-                <span class="bubble-label" style="color:var(--orange)">Suhu</span>
-                <div class="bubble-value-row">
-                    <span id="bubble-suhu" class="bubble-value">--.-</span>
-                    <span class="bubble-unit">°C</span>
+        <!-- ══ AKTUATOR & STATUS (v7 — menggantikan Gas Quality Indicator) ══ -->
+        <section class="section-indikator">
+            <h2 class="section-indikator-title">
+                <span>AKTUATOR &amp; STATUS</span>
+                <span class="sub-text-ind">RELAY · SSR · MOSFET · STATE · REALTIME</span>
+            </h2>
+
+            <div class="aktuator-grid">
+                <div class="akt-item">
+                    <span class="akt-label">LAMPU 1+2</span>
+                    <span class="akt-badge off" id="akt-lampu12">--</span>
+                </div>
+                <div class="akt-item">
+                    <span class="akt-label">LAMPU 3</span>
+                    <span class="akt-badge off" id="akt-lampu3">--</span>
+                </div>
+                <div class="akt-item">
+                    <span class="akt-label">KIPAS</span>
+                    <span class="akt-badge off" id="akt-kipas">--</span>
+                </div>
+                <div class="akt-item">
+                    <span class="akt-label">MOTOR</span>
+                    <span class="akt-badge off" id="akt-motor">--</span>
+                </div>
+                <div class="akt-item">
+                    <span class="akt-label">MODE LAMPU</span>
+                    <span class="akt-badge mode" id="akt-mode-lampu">--</span>
+                </div>
+                <div class="akt-item">
+                    <span class="akt-label">MODE KIPAS</span>
+                    <span class="akt-badge mode" id="akt-mode-kipas">--</span>
                 </div>
             </div>
-            <div class="bubble-box">
-                <span class="bubble-label" style="color:var(--teal)">Humidity</span>
-                <div class="bubble-value-row">
-                    <span id="bubble-hum" class="bubble-value">--.-</span>
-                    <span class="bubble-unit">%</span>
+
+            <div class="state-row">
+                <span class="state-label">SYSTEM STATE</span>
+                <span class="state-badge" id="akt-state">--</span>
+            </div>
+
+            <div class="flags-row">
+                <span class="flag off" id="flag-emergency">EMERGENCY</span>
+                <span class="flag off" id="flag-sensor-err">SENSOR ERROR</span>
+                <span class="flag off" id="flag-failsafe">FAILSAFE</span>
+                <span class="flag off" id="flag-rtc">RTC OK</span>
+            </div>
+
+        </section>
+
+        <!-- ══ REMOTE CONTROL ════════════════════════════════════ -->
+        <section class="section-remote">
+            <h2 class="section-remote-title">
+                <span>REMOTE CONTROL</span>
+                <span class="sub-text-ctrl">REALTIME · MQTT · MANUAL OVERRIDE · FAILSAFE PROTECTED</span>
+            </h2>
+            <div id="remote-control-section">
+                <!-- Diisi oleh control.js -->
+                <div style="color:#333;font-size:11px;letter-spacing:1px;padding:20px 0;">
+                    Memuat remote control system...
                 </div>
             </div>
-        </div>
+        </section>
 
-        <!-- Waktu terakhir data -->
-        <div class="last-update-row">
-            Waktu data: <span id="last-update">--</span>
-        </div>
-    </div>
+        <!-- ══ DATA LOGGING TABLE ════════════════════════════════════ -->
+        <header style="margin-top: 40px; margin-bottom: 25px;">
+            <h2 style="
+                display: flex;
+                align-items: baseline;
+                gap: 15px;
+                font-size: clamp(1.2rem, 4vw, 2rem);
+                font-weight: bold;
+                letter-spacing: 3px;
+                line-height: 1;
+                text-transform: uppercase;
+                flex-wrap: wrap;
+            ">
+                <span>DATA LOGGING</span>
+                <span class="sub-text" style="
+                    font-size: clamp(0.65rem, 1.5vw, 0.9rem);
+                    color: #888;
+                    letter-spacing: 1px;
+                    font-weight: normal;
+                    text-transform: none;
+                ">LIVE DATABASE · UPDATE TIAP 15 DETIK · MAX 500 DATA · LOG SD + GSHEETS TIAP 10 MENIT</span>
+            </h2>
+        </header>
 
-    <!-- ── CARD: AKTUATOR + STATE + FLAGS ───────────────── -->
-    <div class="card">
-        <div class="section-header">
-            <span class="section-title">Aktuator & Status</span>
-            <span class="section-sub">DHT22 GPIO4 · Relay · SSR · MOSFET</span>
-        </div>
-
-        <!-- Aktuator grid -->
-        <div class="actuator-container">
-            <div class="actuator-card">
-                <span class="actuator-label">Lampu 1+2</span>
-                <span class="actuator-value off" id="act-lampu12">--</span>
-            </div>
-            <div class="actuator-card">
-                <span class="actuator-label">Lampu 3</span>
-                <span class="actuator-value off" id="act-lampu3">--</span>
-            </div>
-            <div class="actuator-card">
-                <span class="actuator-label">Kipas</span>
-                <span class="actuator-value off" id="act-kipas">--</span>
-            </div>
-            <div class="actuator-card">
-                <span class="actuator-label">Motor</span>
-                <span class="actuator-value off" id="act-motor">--</span>
-            </div>
-            <div class="actuator-card">
-                <span class="actuator-label">Mode Lampu</span>
-                <span class="actuator-value off" id="act-mode-lampu">--</span>
-            </div>
-            <div class="actuator-card">
-                <span class="actuator-label">Mode Kipas</span>
-                <span class="actuator-value off" id="act-mode-kipas">--</span>
-            </div>
-        </div>
-
-        <!-- State badge -->
-        <div class="section-header" style="margin-top:4px">
-            <span class="section-title">System State</span>
-        </div>
-
-        <div class="actuator-card" style="border-color:var(--border-strong)">
-            <span class="actuator-label">State</span>
-            <span class="actuator-value state-startup" id="act-state">--</span>
-        </div>
-
-        <!-- Flag badges -->
-        <div class="flag-row">
-            <span class="flag-badge flag-off" id="flag-emergency">EMERGENCY</span>
-            <span class="flag-badge flag-off" id="flag-sensor-err">SENSOR ERROR</span>
-            <span class="flag-badge flag-off" id="flag-failsafe">FAILSAFE AKTIF</span>
-            <span class="flag-badge flag-off" id="flag-rtc">RTC MILLIS</span>
-        </div>
-
-        <!-- Hysteresis reference -->
-        <div class="section-header" style="margin-top:4px">
-            <span class="section-title">Referensi Threshold</span>
-        </div>
-        <div style="font-family:var(--mono);font-size:10px;color:var(--text-dim);line-height:1.8">
-            L1+2 ON &lt; 37.8°C &nbsp;|&nbsp; OFF &gt; 38.1°C<br>
-            L3 ON &lt; 37.0°C &nbsp;&nbsp;&nbsp;|&nbsp; OFF &gt; 37.3°C<br>
-            Kipas ON ≥ 38.5°C / Humi ≥ 75%<br>
-            Emergency LOCK ≥ 40.0°C
-        </div>
-    </div>
-
-    <!-- ── CARD: DATA LOGGING TABLE ─────────────────────── -->
-    <div class="card">
-        <div class="section-header">
-            <span class="section-title">Data Logging</span>
-            <span class="section-sub">Live Database · Max 100 baris</span>
-        </div>
-
-        <!-- Toolbar: filter + download + interval -->
-        <div class="table-toolbar">
-
-            <!-- Filter -->
-            <div class="toolbar-group">
-                <span class="toolbar-label">Filter:</span>
-                <input id="filter-date" class="toolbar-input" type="date" title="Tanggal">
-                <input id="filter-hour" class="toolbar-input" type="number"
-                       min="0" max="23" placeholder="Jam (0-23)"
-                       title="Filter jam (0–23)" style="width:100px">
-            </div>
-
-            <div class="toolbar-divider"></div>
-
-            <!-- Download -->
-            <div class="toolbar-group">
-                <span class="toolbar-label">Download:</span>
-                <button class="btn-toolbar solid-green" onclick="downloadData('csv')">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                        <polyline points="7,10 12,15 17,10"/>
-                        <line x1="12" y1="15" x2="12" y2="3"/>
-                    </svg>
-                    CSV
-                </button>
-                <button class="btn-toolbar solid-blue" onclick="downloadData('excel')">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                        <polyline points="7,10 12,15 17,10"/>
-                        <line x1="12" y1="15" x2="12" y2="3"/>
-                    </svg>
-                    Excel
-                </button>
-            </div>
-
-            <div class="toolbar-divider"></div>
-
-            <!-- Interval badge -->
-            <div class="toolbar-group">
-                <span class="toolbar-label">Refresh:</span>
-                <span class="interval-badge" id="interval-badge">15s</span>
-                <button class="btn-toolbar outline" onclick="toggleSettingsPanel()">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                        <circle cx="12" cy="12" r="3"/>
-                        <path d="M19.07 4.93A10 10 0 0 0 4.93 19.07"/>
-                    </svg>
-                    Ubah
-                </button>
-            </div>
-
-        </div>
-
-        <!-- Table -->
         <div class="table-wrapper">
             <table>
                 <thead>
                     <tr>
-                        <th>Waktu</th>
-                        <th>Suhu (°C)</th>
-                        <th>Humi (%)</th>
-                        <th>L1+2</th>
-                        <th>L3</th>
-                        <th>Kipas</th>
-                        <th>Motor</th>
-                        <th>State</th>
+                        <th>WAKTU</th>
+                        <th>SUHU (°C)</th>
+                        <th>HUMI (%)</th>
+                        <th>LAMPU 1+2</th>
+                        <th>LAMPU 3</th>
+                        <th>KIPAS</th>
+                        <th>MOTOR</th>
+                        <th>STATE</th>
                     </tr>
                 </thead>
                 <tbody id="data-container">
                     <tr>
-                        <td colspan="8" class="td-empty">
-                            Menghubungkan ke server…<br>
-                            <small>Pastikan node server.js sudah berjalan</small>
+                        <td colspan="8" style="padding: 100px; color: #888; border: 1px solid #ffffff; text-align: center;">
+                            Menghubungkan ke server... <br>
+                            (Pastikan node server.js sudah dijalankan)
                         </td>
                     </tr>
                 </tbody>
@@ -283,12 +487,101 @@
         </div>
     </div>
 
-</div><!-- /container-utama -->
+    <script>
+        function cekFullData() {
+            window.open("https://docs.google.com/spreadsheets/d/1KZvujEP07_rRav0wnBQSpgVL6D_3RHW-PgRhf80h_kI/edit?usp=sharing", "_blank");
+        }
 
-<!-- Scripts — urutan penting -->
-<script src="js/api.js"></script>
-<script src="js/chart-init.js"></script>
-<script src="js/app.js"></script>
+        function updateTampilanUI() {
+            const btn   = document.getElementById('btn-start-stop');
+            const label = document.getElementById('label-start-stop');
+            const icon  = document.getElementById('icon-start-stop');
+            const pulse = document.getElementById('pulse-icon');
+            if (!btn || !label || !icon || !pulse) return;
 
+            const aktif = window.dashboardRunning && window.espSedangOnline;
+            pulse.style.backgroundColor = aktif ? '#22c55e' : '#ef4444';
+            pulse.style.boxShadow       = aktif ? '0 0 10px #22c55e' : '0 0 10px #ef4444';
+
+            if (window.dashboardRunning) {
+                btn.classList.remove('stopped');
+                label.textContent = 'STOP';
+                icon.innerHTML = '<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>';
+            } else {
+                btn.classList.add('stopped');
+                label.textContent = 'START';
+                icon.innerHTML = '<polygon points="5,3 19,12 5,21"></polygon>';
+            }
+        }
+
+        async function toggleStartStop() {
+            if (window._toggleBusy) return;
+            window._toggleBusy = true;
+
+            const btn    = document.getElementById('btn-start-stop');
+            const action = window.dashboardRunning ? 'stop' : 'start';
+
+            if (btn) btn.disabled = true;
+
+            try {
+                const res = await fetch(window.getApiUrl('/api/control'), {
+                    method:  'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action })
+                });
+
+                if (!res.ok) {
+                    console.error('[toggleStartStop] HTTP error:', res.status);
+                } else {
+                    const result = await res.json();
+                    if (result.ok) {
+                        window.dashboardRunning = result.running;
+                        updateTampilanUI();
+                        console.log(`✅ [toggleStartStop] ${action.toUpperCase()} OK → running=${result.running}`);
+                    } else {
+                        console.warn('[toggleStartStop] Backend error:', result.message);
+                    }
+                }
+
+            } catch (err) {
+                console.error('[toggleStartStop] Network error:', err.message);
+            } finally {
+                window._toggleBusy = false;
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        function simpanBackendUrl() {
+            const url    = document.getElementById('input-backend-url').value.trim();
+            const status = document.getElementById('ngrok-status');
+            if (url === '') {
+                localStorage.removeItem('backendUrl');
+                status.textContent = '✓ Dihapus — pakai localhost';
+            } else {
+                localStorage.setItem('backendUrl', url);
+                status.textContent = '✓ Tersimpan: ' + url;
+            }
+            status.style.color = '#22c55e';
+            setTimeout(() => {
+                document.getElementById('ngrok-panel').classList.remove('open');
+                status.style.color = '#555';
+            }, 1500);
+        }
+
+        window.addEventListener('load', function() {
+            const saved = localStorage.getItem('backendUrl');
+            if (saved) {
+                document.getElementById('input-backend-url').value = saved;
+                document.getElementById('ngrok-status').textContent = 'URL aktif: ' + saved;
+            }
+        });
+
+        window.updateTampilanUI = updateTampilanUI;
+        updateTampilanUI();
+    </script>
+
+    <script src="chart.js"></script>
+    <script src="script.js"></script>
+    <script src="control.js"></script>
 </body>
 </html>

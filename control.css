@@ -1,0 +1,555 @@
+/* ============================================================
+   control.css — Remote Control Panel v2.0
+   HANYA tambahan — tidak override tampilan lama
+   ============================================================ */
+
+/* ── SECTION REMOTE CONTROL ────────────────────────────── */
+.section-remote {
+    margin-top: 40px;
+    margin-bottom: 30px;
+    padding: 30px;
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 4px;
+}
+
+.section-remote-title {
+    display: flex;
+    align-items: baseline;
+    gap: 15px;
+    font-size: clamp(1.2rem, 4vw, 2rem);
+    font-weight: bold;
+    letter-spacing: 3px;
+    line-height: 1;
+    text-transform: uppercase;
+    flex-wrap: wrap;
+    margin-bottom: 28px;
+    color: #fff;
+}
+
+.sub-text-ctrl {
+    font-size: clamp(0.65rem, 1.5vw, 0.9rem);
+    color: #888;
+    letter-spacing: 1px;
+    font-weight: normal;
+    text-transform: none;
+    font-family: 'Space Mono', monospace;
+}
+
+/* ── MODE BAR ──────────────────────────────────────────── */
+.mode-bar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 28px;
+    flex-wrap: wrap;
+}
+
+.mode-label {
+    font-size: 11px;
+    letter-spacing: 2px;
+    color: #555;
+    text-transform: uppercase;
+}
+
+.mode-btn-group {
+    display: flex;
+    gap: 0;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.mode-btn {
+    background: transparent;
+    border: none;
+    color: #555;
+    font-family: 'Space Mono', monospace;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 2px;
+    padding: 8px 20px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-transform: uppercase;
+    position: relative;
+}
+
+.mode-btn + .mode-btn {
+    border-left: 1px solid rgba(255,255,255,0.12);
+}
+
+.mode-btn:hover:not(.active) {
+    color: #aaa;
+    background: rgba(255,255,255,0.04);
+}
+
+.mode-btn.active.auto {
+    background: rgba(34,197,94,0.1);
+    color: #22c55e;
+    border-color: transparent;
+}
+
+.mode-btn.active.manual {
+    background: rgba(59,130,246,0.12);
+    color: #3b82f6;
+    border-color: transparent;
+}
+
+/* Failsafe indicator di mode bar */
+.failsafe-badge {
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1.5px;
+    padding: 5px 12px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    transition: all 0.3s ease;
+}
+
+.failsafe-badge.inactive {
+    color: #333;
+    border: 1px solid #222;
+    background: transparent;
+}
+
+.failsafe-badge.active {
+    color: #ef4444;
+    border: 1px solid #ef444444;
+    background: #ef444412;
+    animation: pulse-red 1.5s infinite;
+}
+
+@keyframes pulse-red {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(239,68,68,0); }
+    50%       { box-shadow: 0 0 0 4px rgba(239,68,68,0.15); }
+}
+
+/* ── CONTROL GRID ──────────────────────────────────────── */
+.control-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 16px;
+    margin-bottom: 28px;
+}
+
+/* ── CONTROL CARD ──────────────────────────────────────── */
+.ctrl-card {
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 10px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.ctrl-card.active-device {
+    border-color: rgba(255,255,255,0.18);
+    background: rgba(255,255,255,0.04);
+}
+
+.ctrl-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.ctrl-device-name {
+    font-size: 11px;
+    letter-spacing: 2px;
+    color: #666;
+    text-transform: uppercase;
+    font-weight: bold;
+}
+
+.ctrl-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #333;
+    transition: background 0.3s ease, box-shadow 0.3s ease;
+    flex-shrink: 0;
+}
+
+.ctrl-status-dot.on {
+    background: #22c55e;
+    box-shadow: 0 0 6px rgba(34,197,94,0.6);
+}
+
+.ctrl-status-dot.off {
+    background: #333;
+}
+
+.ctrl-status-dot.auto {
+    background: #3b82f6;
+    box-shadow: 0 0 6px rgba(59,130,246,0.5);
+}
+
+.ctrl-status-dot.busy {
+    background: #eab308;
+    animation: spin-dot 0.8s linear infinite;
+}
+
+@keyframes spin-dot {
+    0%   { opacity: 1; }
+    50%  { opacity: 0.3; }
+    100% { opacity: 1; }
+}
+
+/* ── TOGGLE SWITCH ─────────────────────────────────────── */
+.toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.toggle-label-text {
+    font-size: 12px;
+    color: #888;
+    letter-spacing: 1px;
+}
+
+.toggle-switch {
+    position: relative;
+    width: 52px;
+    height: 28px;
+    flex-shrink: 0;
+}
+
+.toggle-switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+    position: absolute;
+}
+
+.toggle-track {
+    position: absolute;
+    inset: 0;
+    background: #1a1a1a;
+    border: 1px solid #2a2a2a;
+    border-radius: 100px;
+    cursor: pointer;
+    transition: background 0.25s ease, border-color 0.25s ease;
+}
+
+.toggle-track::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 20px;
+    height: 20px;
+    background: #444;
+    border-radius: 50%;
+    transition: transform 0.25s ease, background 0.25s ease;
+}
+
+.toggle-switch input:checked + .toggle-track {
+    background: rgba(34,197,94,0.15);
+    border-color: rgba(34,197,94,0.5);
+}
+
+.toggle-switch input:checked + .toggle-track::after {
+    transform: translateX(24px);
+    background: #22c55e;
+}
+
+/* Disabled state */
+.toggle-switch input:disabled + .toggle-track {
+    opacity: 0.3;
+    cursor: not-allowed;
+}
+
+/* ── CONTROL BUTTONS ───────────────────────────────────── */
+.ctrl-btn-row {
+    display: flex;
+    gap: 8px;
+}
+
+.ctrl-btn {
+    flex: 1;
+    background: transparent;
+    border: 1px solid rgba(255,255,255,0.1);
+    color: #555;
+    font-family: 'Space Mono', monospace;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1.5px;
+    padding: 7px 4px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-transform: uppercase;
+    text-align: center;
+}
+
+.ctrl-btn:hover:not(:disabled) {
+    color: #ccc;
+    border-color: rgba(255,255,255,0.25);
+    background: rgba(255,255,255,0.04);
+}
+
+.ctrl-btn.btn-on:hover:not(:disabled) {
+    color: #22c55e;
+    border-color: rgba(34,197,94,0.4);
+    background: rgba(34,197,94,0.06);
+}
+
+.ctrl-btn.btn-off:hover:not(:disabled) {
+    color: #ef4444;
+    border-color: rgba(239,68,68,0.4);
+    background: rgba(239,68,68,0.06);
+}
+
+.ctrl-btn.btn-auto:hover:not(:disabled) {
+    color: #3b82f6;
+    border-color: rgba(59,130,246,0.4);
+    background: rgba(59,130,246,0.06);
+}
+
+.ctrl-btn.active-on {
+    color: #22c55e;
+    border-color: rgba(34,197,94,0.5);
+    background: rgba(34,197,94,0.08);
+}
+
+.ctrl-btn.active-off {
+    color: #ef4444;
+    border-color: rgba(239,68,68,0.5);
+    background: rgba(239,68,68,0.08);
+}
+
+.ctrl-btn.active-auto {
+    color: #3b82f6;
+    border-color: rgba(59,130,246,0.5);
+    background: rgba(59,130,246,0.08);
+}
+
+.ctrl-btn:disabled {
+    opacity: 0.25;
+    cursor: not-allowed;
+}
+
+/* Motor: single trigger button */
+.ctrl-btn-trigger {
+    width: 100%;
+    background: transparent;
+    border: 1px solid rgba(249,115,22,0.3);
+    color: #f97316;
+    font-family: 'Space Mono', monospace;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1.5px;
+    padding: 8px 12px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-transform: uppercase;
+}
+
+.ctrl-btn-trigger:hover:not(:disabled) {
+    background: rgba(249,115,22,0.1);
+    border-color: rgba(249,115,22,0.6);
+}
+
+.ctrl-btn-trigger:disabled {
+    opacity: 0.25;
+    cursor: not-allowed;
+}
+
+.ctrl-btn-trigger.triggered {
+    background: rgba(249,115,22,0.12);
+    border-color: rgba(249,115,22,0.7);
+    animation: motor-pulse 0.5s ease;
+}
+
+@keyframes motor-pulse {
+    0%   { transform: scale(1); }
+    50%  { transform: scale(0.97); }
+    100% { transform: scale(1); }
+}
+
+/* ── STATUS INDICATOR ROW ──────────────────────────────── */
+.ctrl-status-text {
+    font-size: 10px;
+    letter-spacing: 1px;
+    color: #444;
+    font-family: 'Space Mono', monospace;
+    min-height: 14px;
+    transition: color 0.3s ease;
+}
+
+.ctrl-status-text.status-on  { color: #22c55e; }
+.ctrl-status-text.status-off { color: #ef4444; }
+.ctrl-status-text.status-auto{ color: #3b82f6; }
+.ctrl-status-text.status-err { color: #eab308; }
+
+/* ── EMERGENCY SECTION ─────────────────────────────────── */
+.emergency-bar {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 14px 18px;
+    background: rgba(239,68,68,0.04);
+    border: 1px solid rgba(239,68,68,0.15);
+    border-radius: 8px;
+    margin-bottom: 24px;
+    flex-wrap: wrap;
+}
+
+.emergency-bar-label {
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: #ef4444;
+    text-transform: uppercase;
+    font-weight: bold;
+    flex: 1;
+}
+
+.btn-emergency-off {
+    background: transparent;
+    border: 1px solid rgba(239,68,68,0.5);
+    color: #ef4444;
+    font-family: 'Space Mono', monospace;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1.5px;
+    padding: 7px 16px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.btn-emergency-off:hover:not(:disabled) {
+    background: rgba(239,68,68,0.12);
+}
+
+.btn-emergency-off:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
+}
+
+/* ── STATUS PANEL ──────────────────────────────────────── */
+.status-panel {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 24px;
+}
+
+.status-chip {
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1px;
+    padding: 5px 12px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    transition: all 0.3s ease;
+}
+
+.status-chip.chip-online  { color: #22c55e; border: 1px solid #22c55e33; background: #22c55e0a; }
+.status-chip.chip-offline { color: #ef4444; border: 1px solid #ef444433; background: #ef44440a; }
+.status-chip.chip-auto    { color: #3b82f6; border: 1px solid #3b82f633; background: #3b82f60a; }
+.status-chip.chip-manual  { color: #eab308; border: 1px solid #eab30833; background: #eab3080a; }
+.status-chip.chip-failsafe{ color: #ef4444; border: 1px solid #ef444433; background: #ef44440a; animation: pulse-red 1.5s infinite; }
+.status-chip.chip-neutral { color: #444;    border: 1px solid #222;      background: transparent; }
+.status-chip.chip-mqtt-ok { color: #a855f7; border: 1px solid #a855f733; background: #a855f70a; }
+
+/* ── LOG PANEL ─────────────────────────────────────────── */
+.log-panel {
+    margin-top: 24px;
+    border-top: 1px solid rgba(255,255,255,0.05);
+    padding-top: 20px;
+}
+
+.log-panel-title {
+    font-size: 10px;
+    letter-spacing: 2px;
+    color: #444;
+    text-transform: uppercase;
+    margin-bottom: 12px;
+}
+
+.log-entries {
+    max-height: 200px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #222 transparent;
+}
+
+.log-entries::-webkit-scrollbar { width: 4px; }
+.log-entries::-webkit-scrollbar-thumb { background: #222; border-radius: 2px; }
+
+.log-entry {
+    display: flex;
+    gap: 10px;
+    padding: 5px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.03);
+    font-size: 10px;
+    font-family: 'Space Mono', monospace;
+    line-height: 1.5;
+    align-items: baseline;
+}
+
+.log-ts   { color: #333; white-space: nowrap; flex-shrink: 0; font-size: 9px; }
+.log-dev  { color: #666; white-space: nowrap; min-width: 52px; }
+.log-act  { color: #aaa; min-width: 52px; white-space: nowrap; }
+.log-result.ok       { color: #22c55e; }
+.log-result.rejected { color: #ef4444; }
+.log-result.override { color: #eab308; }
+.log-reason { color: #444; font-size: 9px; }
+
+/* ── MANUAL INDICATOR ──────────────────────────────────── */
+.manual-timeout-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 10px;
+    color: #444;
+    letter-spacing: 1px;
+    font-family: 'Space Mono', monospace;
+    margin-top: 4px;
+}
+
+.manual-timeout-bar {
+    flex: 1;
+    height: 2px;
+    background: #111;
+    border-radius: 1px;
+    overflow: hidden;
+    max-width: 200px;
+}
+
+.manual-timeout-fill {
+    height: 100%;
+    background: #3b82f6;
+    border-radius: 1px;
+    transition: width 1s linear;
+}
+
+/* ── RESPONSIVE ────────────────────────────────────────── */
+@media (max-width: 768px) {
+    .section-remote { padding: 20px 16px; }
+    .control-grid   { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+    .ctrl-card      { padding: 14px 16px; }
+}
+
+@media (max-width: 480px) {
+    .section-remote    { padding: 16px 12px; }
+    .control-grid      { grid-template-columns: 1fr 1fr; gap: 10px; }
+    .mode-bar          { gap: 10px; }
+    .mode-btn          { padding: 7px 14px; font-size: 10px; }
+    .emergency-bar     { gap: 10px; }
+}
+
+@media (max-width: 360px) {
+    .control-grid { grid-template-columns: 1fr; }
+    .ctrl-btn-row { gap: 6px; }
+    .ctrl-btn     { font-size: 9px; padding: 6px 3px; }
+}
