@@ -1,523 +1,364 @@
 /**
- * script.js — Main controller v7 (FIXED)
+ * api.js — SSE + HTTP API Layer v3.0
+ * ====================================
+ * Layer komunikasi tunggal antara frontend dan server.
+ * Dimuat SEBELUM script.js dan control.js.
  *
- * Perbaikan utama:
- *   1. Integrasi SSE dari api.js — tidak ada polling ganda
- *   2. Persistence via localStorage — mode & setting survive refresh
- *   3. _grafikSudahPushNull dideklarasikan di scope yang benar (fix ReferenceError)
- *   4. fetchData tidak duplikat — semua melalui API layer
- *   5. Polling fallback hanya aktif jika SSE tidak tersedia
- *   6. Debounce renderTabel — tidak render setiap detik tanpa data baru
- *   7. ESP offline detection lebih akurat via SSE status event
- *   8. Reconnect logger
- *   9. Graceful degradasi jika elemen UI tidak ada
+ * Arsitektur:
+ *   1. SSE (Server-Sent Events) → realtime push dari server
+ *   2. HTTP polling fallback → otomatis aktif saat SSE putus
+ *   3. Event bus sederhana → script.js & control.js subscribe di sini
  *
- * Sinkronisasi dengan inkubator_v7.ino:
- *   Field publishSensor():
- *     waktu, suhu, humi, lampu12, lampu3, kipas, motor,
- *     modeLampu, modeKipas, state, emergency, sensorErr,
- *     sensorFailsafe, rtcOK
+ * Events yang di-emit:
+ *   'data'         → payload sensor baru (dari SSE event: data)
+ *   'status'       → { running, espOnline }
+ *   'ctrl'         → { ctrlState }
+ *   'notif'        → { alert, level }
+ *   'arduinoState' → { arduinoState }
+ *   'connected'    → SSE terhubung
+ *   'disconnected' → SSE putus
  *
- * Motor: "AKTIF" / "IDLE"
- * Mode:  "AUTO" / "MANUAL"
- * State: SENSOR_FAILSAFE | EMERGENCY | SENSOR_ERR | STARTUP |
- *        MANUAL | COOLING | STABLE | HEATING_MILD | HEATING_STRONG
+ * Tidak ada polling ganda — hanya satu sumber data yang aktif.
+ *
+ * Sinkronisasi dengan server.js:
+ *   broadcastSSE('data', payload)    → event: data
+ *   broadcastSSE('status', payload)  → event: status
+ *   broadcastSSE('ctrl', payload)    → event: ctrl
+ *   broadcastSSE('notif', payload)   → event: notif
+ *   broadcastSSE('arduinoState', ..) → event: arduinoState
  */
 
-// ─── LOGGER FRONTEND ──────────────────────────────────────────────────────────
-const logger = {
-    info:  (...a) => console.log ('[CTRL]',  ...a),
-    warn:  (...a) => console.warn('[CTRL]',  ...a),
-    error: (...a) => console.error('[CTRL]', ...a),
-    debug: (...a) => {}, // aktifkan: console.log('[CTRL:debug]', ...a)
-};
+(function () {
+    'use strict';
 
-// ─── PERSISTENCE HELPERS ──────────────────────────────────────────────────────
-const Store = {
-    get: (key, fallback = null) => {
-        try {
-            const v = localStorage.getItem(key);
-            return v !== null ? JSON.parse(v) : fallback;
-        } catch { return fallback; }
-    },
-    set: (key, val) => {
-        try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
-    },
-    remove: (key) => { try { localStorage.removeItem(key); } catch {} },
-};
-
-// ─── STATE ────────────────────────────────────────────────────────────────────
-let dataSuhuTerakhir        = { dht: null };
-let waktuDataTerakhirGrafik = '';
-let waktuTerimaDataBaru     = 0;
-let pertamaKaliLoad         = true;
-let _grafikSudahPushNull    = false;  // FIX: dideklarasikan di scope modul
-
-let waktuDataValidTerakhir  = Store.get('lastValidTs', 0); // persist antar refresh
-const TIMEOUT_ESP_MS        = 20000;
-
-let fifoTabel        = [];
-const MAKS_DATA_TABEL = 100;
-let waktuDataTabelTerakhir = '';
-
-// Polling fallback (hanya aktif jika SSE tidak tersedia)
-let _pollingInterval = null;
-let _statusInterval  = null;
-let _grafikInterval  = null;
-let _dataInterval    = null;
-
-// ─── ESP ONLINE STATE ─────────────────────────────────────────────────────────
-// Sumber kebenaran: SSE event 'status' dari server.
-// Fallback: timestamp data terakhir
-function espSedangOnline() {
-    return window.espSedangOnline === true ||
-           (waktuDataValidTerakhir > 0 &&
-            Date.now() - waktuDataValidTerakhir < TIMEOUT_ESP_MS);
-}
-
-// ─── INTEGRASI SSE ────────────────────────────────────────────────────────────
-// api.js memanggil API.init() dan broadcast event ke subscriber.
-// script.js subscribe di sini.
-
-function initSSEHandlers() {
-    if (!window.API) {
-        logger.warn('API tidak tersedia — pastikan api.js dimuat sebelum script.js');
-        startPollingFallback();
+    // ── GUARD ─────────────────────────────────────────────────────────────────
+    if (window.API) {
+        console.warn('[API] api.js sudah dimuat sebelumnya — skip');
         return;
     }
 
-    // Terima data sensor baru (push dari server via SSE)
-    API.on('newData', (payload) => {
-        logger.debug('SSE newData:', payload.suhu);
-        _handleDataPayload(payload);
-    });
-
-    // Terima array data (dari fetch awal atau polling)
-    API.on('data', (dataArr) => {
-        if (!Array.isArray(dataArr) || dataArr.length === 0) return;
-        _handleDataArray(dataArr);
-    });
-
-    // Terima status ESP/server dari SSE
-    API.on('status', (status) => {
-        logger.info('SSE status:', status);
-
-        if (!window._toggleBusy) {
-            window.dashboardRunning = status.running;
-        }
-        window.espSedangOnline = status.espOnline;
-
-        if (!status.espOnline) {
-            logger.warn('⚠️  ESP terputus — update UI');
-            setBubbleOffline();
-        }
-
-        if (typeof window.updateTampilanUI === 'function') {
-            window.updateTampilanUI();
-        }
-    });
-
-    // SSE disconnect → aktifkan polling sementara
-    API.on('disconnected', () => {
-        logger.warn('SSE disconnect — aktifkan polling fallback');
-        startPollingFallback();
-    });
-
-    // SSE connect kembali → matikan polling
-    API.on('connected', () => {
-        logger.info('SSE terhubung — matikan polling fallback');
-        stopPollingFallback();
-    });
-}
-
-// ─── POLLING FALLBACK ─────────────────────────────────────────────────────────
-function startPollingFallback() {
-    if (_pollingInterval) return; // sudah aktif
-
-    logger.info('🔄 Polling fallback aktif');
-
-    _pollingInterval = setInterval(async () => {
-        if (!window.dashboardRunning) return;
-        const data = await API.fetchData();
-        if (data) _handleDataArray(data);
-    }, 2000);
-
-    _statusInterval = setInterval(async () => {
-        const status = await API.fetchStatus();
-        if (!status) {
-            if (!window._toggleBusy) {
-                window.espSedangOnline  = false;
-                window.dashboardRunning = false;
-            }
-            if (typeof window.updateTampilanUI === 'function') window.updateTampilanUI();
-            return;
-        }
-        if (!window._toggleBusy) {
-            window.dashboardRunning = status.running;
-        }
-        window.espSedangOnline = status.espOnline;
-        if (typeof window.updateTampilanUI === 'function') window.updateTampilanUI();
-    }, 3000);
-}
-
-function stopPollingFallback() {
-    if (_pollingInterval) { clearInterval(_pollingInterval); _pollingInterval = null; }
-    if (_statusInterval)  { clearInterval(_statusInterval);  _statusInterval  = null; }
-    logger.info('⏹️  Polling fallback dimatikan');
-}
-
-// ─── HANDLE DATA ─────────────────────────────────────────────────────────────
-function _handleDataPayload(item) {
-    if (!item) return;
-
-    // Update window globals untuk kompatibilitas
-    window.lastSensorData     = window.lastSensorData || [];
-    if (!Array.isArray(window.lastSensorData)) window.lastSensorData = [];
-    // Insert di depan, deduplicate by waktu
-    window.lastSensorData = [item, ...window.lastSensorData.filter(d => d.waktu !== item.waktu)].slice(0, 500);
-    window.lastSensorDataTime = Date.now();
-
-    updateBubble(window.lastSensorData);
-
-    // Update tabel jika ada data baru
-    const waktuBaru = item.waktu;
-    if (waktuBaru !== waktuDataTabelTerakhir) {
-        waktuDataTabelTerakhir = waktuBaru;
-        _appendTabel(item);
-    }
-}
-
-function _handleDataArray(dataArr) {
-    if (!Array.isArray(dataArr) || dataArr.length === 0) return;
-
-    window.lastSensorData     = dataArr;
-    window.lastSensorDataTime = Date.now();
-
-    updateBubble(dataArr);
-    updateTabel(dataArr);
-}
-
-// ─── UPDATE BUBBLE ────────────────────────────────────────────────────────────
-function updateBubble(data) {
-    if (!data || data.length === 0) {
-        setBubbleOffline();
-        return;
+    // ── HELPERS ───────────────────────────────────────────────────────────────
+    function getBaseUrl() {
+        const saved = localStorage.getItem('backendUrl');
+        return (saved && saved.trim()) ? saved.replace(/\/$/, '') : '';
     }
 
-    const item = data[0];
-    const suhu = Number(item.suhu || 0);
-    const humi = Number(item.humi || 0);
-
-    if (item.waktu !== waktuDataTerakhirGrafik) {
-        waktuDataValidTerakhir  = Date.now();
-        waktuDataTerakhirGrafik = item.waktu;
-        Store.set('lastValidTs', waktuDataValidTerakhir);
-
-        pertamaKaliLoad      = false;
-        dataSuhuTerakhir.dht = suhu.toFixed(2);
-        waktuTerimaDataBaru  = Date.now();
-        _grafikSudahPushNull = false;
-
-        logger.debug(`Data baru: suhu=${suhu} humi=${humi} state=${item.state}`);
+    function apiUrl(path) {
+        return getBaseUrl() + path;
     }
 
-    const aktif = espSedangOnline() && waktuDataValidTerakhir > 0;
+    // ── EVENT BUS ─────────────────────────────────────────────────────────────
+    const _listeners = {};  // eventName → [fn]
 
-    if (aktif) {
-        const dhtElem = document.getElementById('bubble-dht');
-        const humElem = document.getElementById('bubble-hum');
-        if (dhtElem) dhtElem.textContent = suhu.toFixed(2);
-        if (humElem) humElem.textContent = humi.toFixed(1);
-    } else {
-        setBubbleOffline();
+    function on(event, fn) {
+        if (!_listeners[event]) _listeners[event] = [];
+        _listeners[event].push(fn);
     }
 
-    updateAktuatorUI(item);
-}
-
-function setBubbleOffline() {
-    const dhtElem = document.getElementById('bubble-dht');
-    const humElem = document.getElementById('bubble-hum');
-    if (dhtElem) dhtElem.textContent = '--.-';
-    if (humElem) humElem.textContent = '--.-';
-}
-
-// ─── UPDATE AKTUATOR, STATE, FLAGS ───────────────────────────────────────────
-function updateAktuatorUI(d) {
-    if (!d) return;
-
-    setAktBadge('akt-lampu12', d.lampu12);
-    setAktBadge('akt-lampu3',  d.lampu3);
-    setAktBadge('akt-kipas',   d.kipas);
-
-    const motorEl = document.getElementById('akt-motor');
-    if (motorEl) {
-        const isAktif = (d.motor === 'AKTIF');
-        motorEl.textContent = d.motor || '--';
-        motorEl.className   = 'akt-badge ' + (isAktif ? 'aktif' : 'off');
+    function off(event, fn) {
+        if (!_listeners[event]) return;
+        _listeners[event] = _listeners[event].filter(f => f !== fn);
     }
 
-    setModeBadge('akt-mode-lampu', d.modeLampu);
-    setModeBadge('akt-mode-kipas', d.modeKipas);
-
-    const stateEl = document.getElementById('akt-state');
-    if (stateEl) {
-        const stateVal = d.state || '--';
-        stateEl.textContent = stateVal;
-        const stateColors = {
-            'SENSOR_FAILSAFE': '#ef4444',
-            'EMERGENCY':       '#ef4444',
-            'SENSOR_ERR':      '#eab308',
-            'STARTUP':         '#8a9099',
-            'MANUAL':          '#3b82f6',
-            'COOLING':         '#14b8a6',
-            'STABLE':          '#22c55e',
-            'HEATING_MILD':    '#f97316',
-            'HEATING_STRONG':  '#f97316',
-        };
-        const c = stateColors[stateVal] || '#8a9099';
-        stateEl.style.color      = c;
-        stateEl.style.border     = `1px solid ${c}33`;
-        stateEl.style.background = `${c}10`;
-    }
-
-    setFlag('flag-emergency',  d.emergency);
-    setFlag('flag-sensor-err', d.sensorErr);
-    setFlag('flag-failsafe',   d.sensorFailsafe);
-    setFlagRtc('flag-rtc',     d.rtcOK);
-}
-
-function setAktBadge(id, val) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const isOn = (val === 'ON');
-    el.textContent = val || '--';
-    el.className   = 'akt-badge ' + (isOn ? 'on' : 'off');
-}
-
-function setModeBadge(id, val) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = val || '--';
-    el.className   = 'akt-badge mode ' + (val === 'MANUAL' ? 'manual' : '');
-}
-
-function setFlag(id, active) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.className = 'flag ' + (active ? 'on' : 'off');
-}
-
-function setFlagRtc(id, active) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.className = 'flag ' + (active ? 'rtc-on' : 'off');
-}
-
-// ─── GRAFIK REALTIME ──────────────────────────────────────────────────────────
-function updateGrafikRealtime() {
-    if (!window.myChart) return;
-    if (!window.dashboardRunning) return;
-
-    const espOffline = !espSedangOnline() &&
-                       (waktuTerimaDataBaru === 0 ||
-                        Date.now() - waktuTerimaDataBaru > TIMEOUT_ESP_MS);
-
-    // Jika ESP sudah offline dan sudah push null sekali, stop push
-    if (espOffline && _grafikSudahPushNull) return;
-
-    const sekarang   = new Date();
-    const labelWaktu = sekarang.toLocaleTimeString('id-ID', {
-        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-    }).replace(/:/g, '.');
-
-    window.myChart.data.labels.push(labelWaktu);
-
-    if (espOffline) {
-        window.myChart.data.datasets[0].data.push(null);
-        _grafikSudahPushNull = true;
-        logger.warn('Grafik: push null (ESP offline)');
-    } else {
-        window.myChart.data.datasets[0].data.push(
-            dataSuhuTerakhir.dht !== null ? dataSuhuTerakhir.dht : null
-        );
-        _grafikSudahPushNull = false;
-    }
-
-    // Jaga max 300 titik (5 menit pada 1 detik/titik)
-    if (window.myChart.data.labels.length > 300) {
-        window.myChart.data.labels.shift();
-        window.myChart.data.datasets[0].data.shift();
-    }
-
-    window.myChart.update('none');
-}
-
-// ─── TABEL ────────────────────────────────────────────────────────────────────
-// Append satu baris baru (lebih efisien dari rebuild seluruh tabel)
-function _appendTabel(item) {
-    if (!window.dashboardRunning) return;
-
-    const formatWaktu = item.waktu
-        ? new Date(item.waktu).toLocaleTimeString('id-ID', {
-            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-          }).replace(/:/g, '.')
-        : '--';
-
-    const row = {
-        formatWaktu,
-        suhu:    Number(item.suhu   || 0).toFixed(2),
-        humi:    Number(item.humi   || 0).toFixed(1),
-        lampu12: item.lampu12  || '--',
-        lampu3:  item.lampu3   || '--',
-        kipas:   item.kipas    || '--',
-        motor:   item.motor    || '--',
-        state:   item.state    || '--',
-    };
-
-    // Deduplicate
-    if (fifoTabel.length > 0 && fifoTabel[0].formatWaktu === row.formatWaktu) return;
-
-    fifoTabel.unshift(row);
-    if (fifoTabel.length > MAKS_DATA_TABEL) fifoTabel.pop();
-
-    renderTabel();
-}
-
-function updateTabel(data) {
-    if (!window.dashboardRunning) return;
-    if (!data || data.length === 0) return;
-
-    const waktuTerbaru = data[0].waktu;
-    if (waktuTerbaru === waktuDataTabelTerakhir) return;
-    waktuDataTabelTerakhir = waktuTerbaru;
-
-    const waktuSudahAda = new Set();
-    const hasil = [];
-
-    for (const item of data) {
-        if (waktuSudahAda.has(item.waktu)) continue;
-        waktuSudahAda.add(item.waktu);
-
-        const formatWaktu = item.waktu
-            ? new Date(item.waktu).toLocaleTimeString('id-ID', {
-                hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-              }).replace(/:/g, '.')
-            : '--';
-
-        hasil.push({
-            formatWaktu,
-            suhu:    Number(item.suhu   || 0).toFixed(2),
-            humi:    Number(item.humi   || 0).toFixed(1),
-            lampu12: item.lampu12  || '--',
-            lampu3:  item.lampu3   || '--',
-            kipas:   item.kipas    || '--',
-            motor:   item.motor    || '--',
-            state:   item.state    || '--',
+    function emit(event, data) {
+        (_listeners[event] || []).forEach(fn => {
+            try { fn(data); } catch (e) { console.error('[API] emit error:', e); }
         });
     }
 
-    fifoTabel = hasil.slice(0, MAKS_DATA_TABEL);
-    renderTabel();
-}
+    // ── STATE ─────────────────────────────────────────────────────────────────
+    let _sseSource       = null;
+    let _sseConnected    = false;
+    let _pollingActive   = false;
+    let _pollingTimer    = null;
+    let _reconnectTimer  = null;
+    let _reconnectDelay  = 2000;
+    const MAX_RECONNECT_DELAY = 30000;
 
-function renderTabel() {
-    const container = document.getElementById('data-container');
-    if (!container) return;
+    // ── SSE ───────────────────────────────────────────────────────────────────
+    function connectSSE() {
+        if (_sseSource) {
+            _sseSource.close();
+            _sseSource = null;
+        }
 
-    const stateColors = {
-        'SENSOR_FAILSAFE': '#ef4444',
-        'EMERGENCY':       '#ef4444',
-        'SENSOR_ERR':      '#eab308',
-        'STARTUP':         '#8a9099',
-        'MANUAL':          '#3b82f6',
-        'COOLING':         '#14b8a6',
-        'STABLE':          '#22c55e',
-        'HEATING_MILD':    '#f97316',
-        'HEATING_STRONG':  '#f97316',
-    };
+        const url = apiUrl('/api/events') + '?t=' + Date.now();
+        console.log('[API] SSE connecting:', url);
 
-    // Gunakan DocumentFragment untuk rendering efisien
-    const fragment = document.createDocumentFragment();
-    fifoTabel.forEach(item => {
-        const c        = stateColors[item.state] || '#8a9099';
-        const l12Color = item.lampu12  === 'ON'    ? '#ffcc00' : '#555';
-        const l3Color  = item.lampu3   === 'ON'    ? '#ffcc00' : '#555';
-        const kipColor = item.kipas    === 'ON'    ? '#00e6e6' : '#555';
-        const motColor = item.motor    === 'AKTIF' ? '#ff6600' : '#555';
-
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-            <td style="color:#aaaaaa;font-size:12px;">${item.formatWaktu}</td>
-            <td class="val-dht">${item.suhu} °C</td>
-            <td style="color:#10b981;font-weight:bold;">${item.humi} %</td>
-            <td style="color:${l12Color};font-weight:bold;">${item.lampu12}</td>
-            <td style="color:${l3Color};font-weight:bold;">${item.lampu3}</td>
-            <td style="color:${kipColor};font-weight:bold;">${item.kipas}</td>
-            <td style="color:${motColor};font-weight:bold;">${item.motor}</td>
-            <td><span style="color:${c};background:${c}18;border:1px solid ${c}44;
-                padding:2px 8px;border-radius:3px;font-size:11px;letter-spacing:0.5px;">
-                ${item.state}</span></td>
-        `;
-        fragment.appendChild(tr);
-    });
-
-    container.innerHTML = '';
-    container.appendChild(fragment);
-}
-
-// ─── JAM REALTIME ─────────────────────────────────────────────────────────────
-function jalankanJamRealTime() {
-    const sekarang = new Date();
-    const jam   = String(sekarang.getHours()).padStart(2, '0');
-    const menit = String(sekarang.getMinutes()).padStart(2, '0');
-    const detik = String(sekarang.getSeconds()).padStart(2, '0');
-    const elemenJam = document.getElementById('realtime-clock');
-    if (elemenJam) elemenJam.textContent = `${jam}:${menit}:${detik}`;
-}
-
-// ─── INISIALISASI ─────────────────────────────────────────────────────────────
-function init() {
-    // 1. Sambungkan SSE handlers
-    initSSEHandlers();
-
-    // 2. Jam realtime
-    setInterval(jalankanJamRealTime, 1000);
-    jalankanJamRealTime();
-
-    // 3. Grafik tiap 1 detik
-    setInterval(updateGrafikRealtime, 1000);
-
-    // 4. Status fallback — jika SSE belum connect, polling status
-    // (akan dihentikan otomatis saat SSE connect di initSSEHandlers)
-    _statusInterval = setInterval(async () => {
-        // Skip jika SSE sudah aktif
-        if (window.API && window.API.isSSEConnected()) {
-            clearInterval(_statusInterval);
-            _statusInterval = null;
+        try {
+            _sseSource = new EventSource(url);
+        } catch (e) {
+            console.error('[API] EventSource tidak tersedia:', e.message);
+            startPollingFallback();
             return;
         }
-        const status = await API.fetchStatus();
-        if (!status) {
-            if (!window._toggleBusy) {
-                window.espSedangOnline  = false;
-                window.dashboardRunning = false;
+
+        // ── SSE OPEN ──────────────────────────────────────────────────────────
+        _sseSource.onopen = () => {
+            _sseConnected   = true;
+            _reconnectDelay = 2000;
+            console.log('[API] SSE terhubung');
+            emit('connected', null);
+            stopPollingFallback();
+        };
+
+        // ── SSE ERROR ─────────────────────────────────────────────────────────
+        _sseSource.onerror = (e) => {
+            _sseConnected = false;
+            console.warn('[API] SSE error — reconnect dalam', _reconnectDelay, 'ms');
+            emit('disconnected', null);
+            startPollingFallback();
+
+            if (_sseSource) { _sseSource.close(); _sseSource = null; }
+
+            clearTimeout(_reconnectTimer);
+            _reconnectTimer = setTimeout(() => {
+                connectSSE();
+            }, _reconnectDelay);
+
+            _reconnectDelay = Math.min(_reconnectDelay * 2, MAX_RECONNECT_DELAY);
+        };
+
+        // ── NAMED EVENTS dari server ──────────────────────────────────────────
+
+        // Init saat pertama connect
+        _sseSource.addEventListener('init', (e) => {
+            try {
+                const d = JSON.parse(e.data);
+                console.log('[API] SSE init:', d);
+
+                if (d.running !== undefined) {
+                    if (!window._toggleBusy) window.dashboardRunning = d.running;
+                    window.espSedangOnline = d.espOnline ?? false;
+                    emit('status', { running: d.running, espOnline: d.espOnline });
+                }
+                if (d.lastData) {
+                    emit('data', d.lastData);
+                }
+                if (d.ctrlState) {
+                    emit('ctrl', { ctrlState: d.ctrlState });
+                }
+            } catch (err) {
+                console.error('[API] Parse SSE init gagal:', err.message);
             }
-        } else {
-            if (!window._toggleBusy) {
-                window.dashboardRunning = status.running;
+        });
+
+        // Data sensor realtime
+        _sseSource.addEventListener('data', (e) => {
+            try {
+                const payload = JSON.parse(e.data);
+                emit('data', payload);
+                // Alias untuk kompatibilitas script.js lama
+                emit('newData', payload);
+            } catch (err) {
+                console.error('[API] Parse SSE data gagal:', err.message);
             }
-            window.espSedangOnline = status.espOnline;
+        });
+
+        // Status ESP / server
+        _sseSource.addEventListener('status', (e) => {
+            try {
+                const payload = JSON.parse(e.data);
+                if (!window._toggleBusy) window.dashboardRunning = payload.running;
+                window.espSedangOnline = payload.espOnline ?? false;
+                emit('status', payload);
+                if (typeof window.updateTampilanUI === 'function') window.updateTampilanUI();
+            } catch (err) {
+                console.error('[API] Parse SSE status gagal:', err.message);
+            }
+        });
+
+        // Control state update
+        _sseSource.addEventListener('ctrl', (e) => {
+            try {
+                const payload = JSON.parse(e.data);
+                emit('ctrl', payload);
+            } catch (err) {
+                console.error('[API] Parse SSE ctrl gagal:', err.message);
+            }
+        });
+
+        // Notif dari Arduino
+        _sseSource.addEventListener('notif', (e) => {
+            try {
+                const payload = JSON.parse(e.data);
+                emit('notif', payload);
+            } catch (err) {
+                console.error('[API] Parse SSE notif gagal:', err.message);
+            }
+        });
+
+        // Arduino internal state
+        _sseSource.addEventListener('arduinoState', (e) => {
+            try {
+                const payload = JSON.parse(e.data);
+                emit('arduinoState', payload);
+            } catch (err) {
+                console.error('[API] Parse SSE arduinoState gagal:', err.message);
+            }
+        });
+    }
+
+    // ── POLLING FALLBACK ──────────────────────────────────────────────────────
+    function startPollingFallback() {
+        if (_pollingActive) return;
+        _pollingActive = true;
+        console.log('[API] Polling fallback aktif');
+
+        async function pollOnce() {
+            if (_sseConnected) {
+                stopPollingFallback();
+                return;
+            }
+
+            // Poll data
+            try {
+                const res = await fetch(apiUrl('/api/data') + '?t=' + Date.now());
+                if (res.ok) {
+                    const dataArr = await res.json();
+                    if (Array.isArray(dataArr) && dataArr.length > 0) {
+                        emit('data', dataArr[0]);
+                        emit('newData', dataArr[0]);
+                        emit('dataArray', dataArr);
+                    }
+                }
+            } catch {}
+
+            // Poll status
+            try {
+                const res = await fetch(apiUrl('/api/status') + '?t=' + Date.now());
+                if (res.ok) {
+                    const status = await res.json();
+                    if (!window._toggleBusy) window.dashboardRunning = status.running;
+                    window.espSedangOnline = status.espOnline ?? false;
+                    emit('status', { running: status.running, espOnline: status.espOnline });
+                    if (status.ctrlState) emit('ctrl', { ctrlState: status.ctrlState });
+                    if (typeof window.updateTampilanUI === 'function') window.updateTampilanUI();
+                }
+            } catch {}
         }
-        if (typeof window.updateTampilanUI === 'function') window.updateTampilanUI();
-    }, 2000);
 
-    logger.info('✅ script.js init selesai');
-}
+        _pollingTimer = setInterval(pollOnce, 2000);
+        pollOnce(); // poll langsung
+    }
 
-// ─── JALANKAN ─────────────────────────────────────────────────────────────────
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-} else {
-    init();
-}
+    function stopPollingFallback() {
+        if (!_pollingActive) return;
+        _pollingActive = false;
+        if (_pollingTimer) { clearInterval(_pollingTimer); _pollingTimer = null; }
+        console.log('[API] Polling fallback dimatikan');
+    }
+
+    // ── HTTP METHODS ──────────────────────────────────────────────────────────
+    async function fetchData(dateFilter, hourFilter) {
+        try {
+            let url = apiUrl('/api/data') + '?t=' + Date.now();
+            if (dateFilter) url += '&date=' + dateFilter;
+            if (hourFilter !== undefined) url += '&hour=' + hourFilter;
+            const res = await fetch(url);
+            if (!res.ok) return null;
+            return await res.json();
+        } catch (e) {
+            console.error('[API] fetchData gagal:', e.message);
+            return null;
+        }
+    }
+
+    async function fetchStatus() {
+        try {
+            const res = await fetch(apiUrl('/api/status') + '?t=' + Date.now());
+            if (!res.ok) return null;
+            return await res.json();
+        } catch (e) {
+            console.error('[API] fetchStatus gagal:', e.message);
+            return null;
+        }
+    }
+
+    async function fetchLatest() {
+        try {
+            const res = await fetch(apiUrl('/api/latest') + '?t=' + Date.now());
+            if (!res.ok) return null;
+            return await res.json();
+        } catch (e) {
+            console.error('[API] fetchLatest gagal:', e.message);
+            return null;
+        }
+    }
+
+    async function sendControl(device, action, clientId) {
+        try {
+            const res = await fetch(apiUrl('/api/ctrl'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ device, action, clientId }),
+            });
+            const data = await res.json();
+            console.log('[API] sendControl result:', data);
+            return data;
+        } catch (e) {
+            console.error('[API] sendControl gagal:', e.message);
+            return { ok: false, reason: e.message };
+        }
+    }
+
+    async function setMode(mode, clientId) {
+        try {
+            const res = await fetch(apiUrl('/api/mode'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode, clientId }),
+            });
+            const data = await res.json();
+            console.log('[API] setMode result:', data);
+            return data;
+        } catch (e) {
+            console.error('[API] setMode gagal:', e.message);
+            return { ok: false, reason: e.message };
+        }
+    }
+
+    // ── VALIDASI TOPIC MQTT ───────────────────────────────────────────────────
+    // Dipakai untuk validasi payload dari server sebelum diproses UI
+    const VALID_TOPICS = [
+        'inkubator/sensor',
+        'inkubator/state',
+        'inkubator/notif',
+        'inkubator/log',
+        'inkubator/cmd/lampu',
+        'inkubator/cmd/kipas',
+        'inkubator/cmd/motor',
+    ];
+
+    function isValidTopic(topic) {
+        return VALID_TOPICS.includes(topic);
+    }
+
+    // ── PUBLIC API ────────────────────────────────────────────────────────────
+    window.API = {
+        on,
+        off,
+        emit,
+        fetchData,
+        fetchStatus,
+        fetchLatest,
+        sendControl,
+        setMode,
+        isSSEConnected: () => _sseConnected,
+        isPollingActive: () => _pollingActive,
+        getBaseUrl,
+        apiUrl,
+        isValidTopic,
+        reconnect: connectSSE,
+    };
+
+    // ── INIT ──────────────────────────────────────────────────────────────────
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', connectSSE);
+    } else {
+        connectSSE();
+    }
+
+    console.log('[API] api.js v3.0 loaded');
+
+})();

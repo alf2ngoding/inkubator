@@ -1,27 +1,30 @@
 /**
- * server.js — Inkubator Backend v2.0 REMOTE CONTROL
- * =====================================================
- * Perubahan dari v1 (server.js lama):
- *   - Socket.IO realtime bidirectional (TAMBAHAN, SSE tetap ada)
- *   - MQTT Publish ke TOPIC_CMD_LAMPU / TOPIC_CMD_MOTOR / TOPIC_CMD_KIPAS
- *   - State manager terpusat (ControlState)
- *   - Command queue + debounce + rate limiter
- *   - Failsafe override: heater OFF + fan ON jika suhu >= SUHU_EMERGENCY
- *   - Persistence: state_control.json survive restart
- *   - Command history (circular buffer 200 entry)
- *   - Anti-spam: max 5 command per device per 10 detik
- *   - Event logger terstruktur
- *
- * ARDUINO TIDAK DIMODIFIKASI — semua control lewat MQTT topics yang
- * sudah di-subscribe oleh Arduino:
- *   inkubator/cmd/lampu  → {state: "ON"|"OFF"|"AUTO"}
- *   inkubator/cmd/kipas  → {state: "ON"|"OFF"|"AUTO"}
- *   inkubator/cmd/motor  → {trigger: true}
+ * server.js — Inkubator Backend v3.0
+ * =====================================
+ * Perubahan dari v2.0:
+ *   - Gunakan shared/config.js sebagai single source of truth
+ *   - MQTT topics dari config (tidak hardcode ulang)
+ *   - Normalisasi payload sensor dikonsolidasi (support Arduino v7 + HTTP push)
+ *   - Validasi topic MQTT — unknown topic langsung log WARNING
+ *   - socket.io sebagai dependency wajib (tidak optional lagi)
+ *   - Log lebih detail untuk publish/subscribe/reconnect/sensor/relay
  *
  * Environment Variables:
- *   MQTT_HOST, MQTT_USER, MQTT_PASS, MQTT_TOPIC
- *   PORT, DATA_FILE, STATE_FILE, CTRL_FILE
+ *   MQTT_HOST, MQTT_USER, MQTT_PASS  — HiveMQ credentials
+ *   PORT                              — default 3000
+ *   DATA_FILE, STATE_FILE, CTRL_FILE  — path JSON cache
+ *   LOG_LEVEL                         — 0=ERROR 1=WARN 2=INFO 3=DEBUG
+ *
+ * MQTT Flow:
+ *   ESP32 → inkubator/sensor    → server prosesData() → SSE/Socket broadcast
+ *   Web   → POST /api/ctrl      → server publishMqttCmd() → inkubator/cmd/*
+ *   ESP32 → inkubator/state     → broadcast arduinoState
+ *   ESP32 → inkubator/notif     → broadcast notif
  */
+
+'use strict';
+
+require('dotenv').config(); 
 
 const mqtt    = require('mqtt');
 const express = require('express');
@@ -30,37 +33,13 @@ const fs      = require('fs');
 const path    = require('path');
 const http    = require('http');
 
-// ── Socket.IO (graceful jika tidak terinstall) ───────────────────────────────
-let io = null;
-try {
-    const { Server } = require('socket.io');
-    const app  = express();
-    const srv  = http.createServer(app);
-    io = new Server(srv, {
-        cors: { origin: '*', methods: ['GET', 'POST'] },
-        pingInterval: 10000,
-        pingTimeout:  5000,
-    });
-    module.exports._srv = srv;
-    module.exports._app = app;
-    // Gunakan srv sebagai server utama
-    global._httpServer = srv;
-    global._app        = app;
-} catch (e) {
-    console.warn('[WARN] socket.io tidak tersedia — fallback SSE only');
-    global._httpServer = null;
-    global._app        = null;
-}
+// ── SHARED CONFIG ─────────────────────────────────────────────────────────────
+const CFG = require('./shared/config.js');
+const MQTT = CFG.mqtt;
+const TIMING = CFG.timing;
+const SUHU   = CFG.suhu;
 
-const app = global._app || express();
-app.use(cors({ origin: '*', methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Cache-Control'] }));
-app.use(express.json());
-app.use(express.static(__dirname));
-app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
-
-// ════════════════════════════════════════════════════════════════════
-// 1. LOGGER TERSTRUKTUR
-// ════════════════════════════════════════════════════════════════════
+// ── LOGGER ────────────────────────────────────────────────────────────────────
 const LOG_LEVEL = { ERROR: 0, WARN: 1, INFO: 2, DEBUG: 3 };
 const currentLevel = process.env.LOG_LEVEL !== undefined
     ? parseInt(process.env.LOG_LEVEL)
@@ -73,22 +52,39 @@ const logger = {
     debug: (msg, ...a) => currentLevel >= 3 && console.log  (`[DEBUG] ${new Date().toISOString()} ${msg}`, ...a),
 };
 
-// ════════════════════════════════════════════════════════════════════
-// 2. PERSISTENCE
-// ════════════════════════════════════════════════════════════════════
+// ── EXPRESS + SOCKET.IO ───────────────────────────────────────────────────────
+const app = express();
+const srv = http.createServer(app);
+
+let io = null;
+try {
+    const { Server } = require('socket.io');
+    io = new Server(srv, {
+        cors: { origin: '*', methods: ['GET', 'POST'] },
+        pingInterval: 10000,
+        pingTimeout:  5000,
+    });
+    logger.info('✅ Socket.IO initialized');
+} catch (e) {
+    logger.warn('[WARN] socket.io tidak tersedia — SSE only mode');
+}
+
+app.use(cors({ origin: '*', methods: ['GET', 'POST', 'OPTIONS'], allowedHeaders: ['Content-Type', 'Cache-Control'] }));
+app.use(express.json());
+app.use(express.static(__dirname));
+app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+
+// ── PERSISTENCE ───────────────────────────────────────────────────────────────
 const DATA_FILE  = process.env.DATA_FILE  || path.join(__dirname, 'data_cache.json');
 const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state_cache.json');
 const CTRL_FILE  = process.env.CTRL_FILE  || path.join(__dirname, 'state_control.json');
-const MAKS_DATA  = 500;
+const MAKS_DATA  = TIMING.maxDataCache || 500;
 
 function loadJson(filePath, fallback) {
     try {
-        if (fs.existsSync(filePath)) {
-            const raw = fs.readFileSync(filePath, 'utf8');
-            return JSON.parse(raw);
-        }
+        if (fs.existsSync(filePath)) return JSON.parse(fs.readFileSync(filePath, 'utf8'));
     } catch (err) {
-        logger.warn(`loadJson(${filePath}) gagal: ${err.message}`);
+        logger.warn(`loadJson(${filePath}): ${err.message}`);
     }
     return fallback;
 }
@@ -97,53 +93,43 @@ function saveJson(filePath, data) {
     try {
         fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
     } catch (err) {
-        logger.error(`saveJson(${filePath}) gagal: ${err.message}`);
+        logger.error(`saveJson(${filePath}): ${err.message}`);
     }
 }
 
 let sensorDataList = loadJson(DATA_FILE, []);
-logger.info(`📂 Loaded ${sensorDataList.length} data entries dari cache.`);
+logger.info(`📂 Loaded ${sensorDataList.length} data entries dari cache`);
 
 const savedState  = loadJson(STATE_FILE, { running: true, stopOlehUser: false });
 let statusRunning = savedState.running;
 let stopOlehUser  = savedState.stopOlehUser;
 
-function persistState() {
-    saveJson(STATE_FILE, { running: statusRunning, stopOlehUser });
-}
-function persistData() {
-    saveJson(DATA_FILE, sensorDataList.slice(0, MAKS_DATA));
-}
+function persistState() { saveJson(STATE_FILE, { running: statusRunning, stopOlehUser }); }
+
+function persistData() { saveJson(DATA_FILE, sensorDataList.slice(0, MAKS_DATA)); }
 let _persistDataTimer = null;
 function debouncePersistData() {
     if (_persistDataTimer) clearTimeout(_persistDataTimer);
     _persistDataTimer = setTimeout(persistData, 5000);
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 3. CONTROL STATE — sumber kebenaran tunggal
-// ════════════════════════════════════════════════════════════════════
+// ── CONTROL STATE ─────────────────────────────────────────────────────────────
 const DEFAULT_CTRL = {
-    mode:     'AUTO',         // 'AUTO' | 'MANUAL'
-    lampu:    'AUTO',         // 'ON' | 'OFF' | 'AUTO'
-    kipas:    'AUTO',
-    motor:    'IDLE',         // 'IDLE' | 'TRIGGER' (one-shot)
-    failsafe: false,
-    lastUpdateAt: null,
+    mode:          CFG.modes.AUTO,
+    lampu:         CFG.modes.AUTO,
+    kipas:         CFG.modes.AUTO,
+    motor:         CFG.motorStates.IDLE,
+    failsafe:      false,
+    lastUpdateAt:  null,
     lastUpdatedBy: null,
 };
 
 let ctrlState = Object.assign({}, DEFAULT_CTRL, loadJson(CTRL_FILE, {}));
-// Pastikan motor tidak tersimpan dalam state TRIGGER
-ctrlState.motor = 'IDLE';
+ctrlState.motor = CFG.motorStates.IDLE; // Motor tidak persist TRIGGER
 
-function persistCtrl() {
-    saveJson(CTRL_FILE, ctrlState);
-}
+function persistCtrl() { saveJson(CTRL_FILE, ctrlState); }
 
-// ════════════════════════════════════════════════════════════════════
-// 4. COMMAND HISTORY (circular buffer 200 entry)
-// ════════════════════════════════════════════════════════════════════
+// ── COMMAND HISTORY ───────────────────────────────────────────────────────────
 const CMD_HISTORY_MAX = 200;
 const cmdHistory = [];
 
@@ -151,7 +137,7 @@ function logCmd(device, action, source, result, reason) {
     const entry = {
         ts: new Date().toISOString(),
         device, action, source,
-        result,       // 'OK' | 'REJECTED' | 'FAILSAFE_OVERRIDE'
+        result,
         reason: reason || null,
     };
     cmdHistory.unshift(entry);
@@ -160,10 +146,8 @@ function logCmd(device, action, source, result, reason) {
     return entry;
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 5. ANTI-SPAM — max 5 command / device / 10 detik
-// ════════════════════════════════════════════════════════════════════
-const spamMap = {};     // key: `${socketId}:${device}` → [{ts}]
+// ── ANTI-SPAM ─────────────────────────────────────────────────────────────────
+const spamMap = {};
 const SPAM_WINDOW_MS = 10000;
 const SPAM_MAX_CMD   = 5;
 
@@ -177,9 +161,7 @@ function isSpam(clientId, device) {
     return false;
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 6. SSE — push ke semua browser
-// ════════════════════════════════════════════════════════════════════
+// ── SSE ───────────────────────────────────────────────────────────────────────
 const sseClients = new Set();
 
 setInterval(() => {
@@ -196,6 +178,11 @@ function broadcastSSE(event, data) {
     dead.forEach(c => sseClients.delete(c));
 }
 
+function broadcast(event, data) {
+    broadcastSSE(event, data);
+    if (io) io.emit(event, data);
+}
+
 app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -206,9 +193,9 @@ app.get('/api/events', (req, res) => {
     logger.info(`SSE klien terhubung. Total: ${sseClients.size}`);
 
     res.write(`event: init\ndata: ${JSON.stringify({
-        running:    statusRunning,
-        espOnline:  espOnline(),
-        lastData:   sensorDataList[0] || null,
+        running:   statusRunning,
+        espOnline: espOnline(),
+        lastData:  sensorDataList[0] || null,
         ctrlState,
     })}\n\n`);
 
@@ -218,105 +205,103 @@ app.get('/api/events', (req, res) => {
     });
 });
 
-// ════════════════════════════════════════════════════════════════════
-// 7. ESP ONLINE DETECTION
-// ════════════════════════════════════════════════════════════════════
+// ── ESP ONLINE DETECTION ──────────────────────────────────────────────────────
 let waktuDataTerakhir = null;
-const TIMEOUT_ESP_MS  = 20000;
 let _espWasOnline     = false;
 
 function espOnline() {
-    return waktuDataTerakhir !== null && (Date.now() - waktuDataTerakhir) < TIMEOUT_ESP_MS;
+    return waktuDataTerakhir !== null &&
+           (Date.now() - waktuDataTerakhir) < (TIMING.espTimeoutMs || 20000);
 }
 
 setInterval(() => {
     const online = espOnline();
-    if (_espWasOnline !== online) {
-        _espWasOnline = online;
-        if (!online) {
-            logger.warn('⚠️  ESP terputus');
-            if (statusRunning && !stopOlehUser) { statusRunning = false; persistState(); }
-        } else {
-            logger.info('✅ ESP kembali online');
-            if (!statusRunning && !stopOlehUser) { statusRunning = true; persistState(); }
-        }
-        const statusPayload = { running: statusRunning, espOnline: online };
-        broadcastSSE('status', statusPayload);
-        if (io) io.emit('status', statusPayload);
+    if (_espWasOnline === online) return;
+    _espWasOnline = online;
+
+    if (!online) {
+        logger.warn('⚠️  ESP terputus');
+        if (statusRunning && !stopOlehUser) { statusRunning = false; persistState(); }
+    } else {
+        logger.info('✅ ESP kembali online');
+        if (!statusRunning && !stopOlehUser) { statusRunning = true; persistState(); }
     }
+
+    broadcast('status', { running: statusRunning, espOnline: online });
 }, 2000);
 
-// ════════════════════════════════════════════════════════════════════
-// 8. FAILSAFE CHECK — override manual jika suhu berbahaya
-// ════════════════════════════════════════════════════════════════════
-const SUHU_EMERGENCY_FAILSAFE = 39.5;
-const SUHU_FAILSAFE_CLEAR     = 38.0;
-
+// ── FAILSAFE CHECK ────────────────────────────────────────────────────────────
 function checkFailsafe(suhu) {
     const prev = ctrlState.failsafe;
 
-    if (!ctrlState.failsafe && suhu >= SUHU_EMERGENCY_FAILSAFE) {
-        logger.warn(`🚨 FAILSAFE AKTIF — suhu=${suhu}°C >= ${SUHU_EMERGENCY_FAILSAFE}°C`);
+    if (!ctrlState.failsafe && suhu >= SUHU.failsafeAktif) {
+        logger.warn(`🚨 FAILSAFE AKTIF — suhu=${suhu}°C >= ${SUHU.failsafeAktif}°C`);
         ctrlState.failsafe = true;
 
-        // Override ke AUTO jika MANUAL mode aktif
-        if (ctrlState.mode === 'MANUAL') {
-            ctrlState.mode  = 'AUTO';
-            ctrlState.lampu = 'AUTO';
-            ctrlState.kipas = 'AUTO';
-            // Publish failsafe ke Arduino
-            publishMqttCmd('lampu', { state: 'AUTO' });
-            publishMqttCmd('kipas', { state: 'AUTO' });
+        if (ctrlState.mode === CFG.modes.MANUAL) {
+            ctrlState.mode  = CFG.modes.AUTO;
+            ctrlState.lampu = CFG.modes.AUTO;
+            ctrlState.kipas = CFG.modes.AUTO;
+            publishMqttCmd('lampu', { state: CFG.modes.AUTO });
+            publishMqttCmd('kipas', { state: CFG.modes.AUTO });
             logCmd('SYSTEM', 'FAILSAFE_OVERRIDE', 'server', 'FAILSAFE_OVERRIDE', `suhu=${suhu}`);
         }
         persistCtrl();
-    } else if (ctrlState.failsafe && suhu < SUHU_FAILSAFE_CLEAR) {
-        logger.info(`✅ Failsafe clear — suhu=${suhu}°C < ${SUHU_FAILSAFE_CLEAR}°C`);
+    } else if (ctrlState.failsafe && suhu < SUHU.failsafeClear) {
+        logger.info(`✅ Failsafe clear — suhu=${suhu}°C < ${SUHU.failsafeClear}°C`);
         ctrlState.failsafe = false;
         persistCtrl();
     }
 
     if (prev !== ctrlState.failsafe) {
-        const payload = { ctrlState: { ...ctrlState } };
-        broadcastSSE('ctrl', payload);
-        if (io) io.emit('ctrl', payload);
+        broadcast('ctrl', { ctrlState: { ...ctrlState } });
     }
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 9. DATA PROCESSOR
-// ════════════════════════════════════════════════════════════════════
+// ── DATA PROCESSOR ────────────────────────────────────────────────────────────
 function parseNum(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
-
 let slotTerakhir = null;
 
 function prosesData(raw) {
     waktuDataTerakhir = Date.now();
 
-    if (!statusRunning && !stopOlehUser) {
-        statusRunning = true;
-        persistState();
-    }
+    if (!statusRunning && !stopOlehUser) { statusRunning = true; persistState(); }
 
+    // Throttle: 15 detik slot
     const now  = new Date();
     const slot = Math.floor(now.getUTCSeconds() / 15) * 15;
     now.setUTCSeconds(slot, 0);
     const kunci = now.toISOString();
-    if (slotTerakhir === kunci) { logger.debug('Throttle: slot sama, skip.'); return null; }
+    if (slotTerakhir === kunci) { logger.debug('Throttle: slot sama, skip'); return null; }
     slotTerakhir = kunci;
     if (!statusRunning) { logger.debug('⏸️  STOP — data dibuang'); return null; }
 
-    // Normalisasi field: Arduino v18 pakai "temperature"/"humidity"/"L12"/"fan" dll
-    // server.js lama pakai "suhu"/"humi"/"lampu12"/"kipas"
-    // Support KEDUANYA
-    const suhuVal  = parseNum(raw.suhu          ?? raw.temperature);
-    const humiVal  = parseNum(raw.humi          ?? raw.humidity);
-    const lampu12  = raw.lampu12  || (raw.L12  === 'ACTIVE' ? 'ON' : raw.L12 === 'IDLE' ? 'OFF' : raw.L12)  || 'OFF';
-    const lampu3   = raw.lampu3   || (raw.L3   === 'YES'    ? 'ON' : raw.L3)    || 'ON'; // L3 ALWAYS ON
-    const kipasVal = raw.kipas    || (raw.fan  === 'ACTIVE' ? 'ON' : raw.fan  === 'IDLE' ? 'OFF' : raw.fan) || 'OFF';
-    const motorVal = raw.motor    || (raw.motor === 'ACTIVE' ? 'AKTIF' : raw.motor === 'IDLE' ? 'IDLE' : raw.motor) || 'IDLE';
-    const modeLamp = raw.modeLampu || raw.modeFan  || 'AUTO';
-    const modeKip  = raw.modeKipas || raw.modeFan  || 'AUTO';
+    // ── NORMALISASI FIELD ─────────────────────────────────────────────────────
+    // Support: Arduino v7 (suhu/humi/lampu12/kipas) + HTTP push alternatif
+    const suhuVal  = parseNum(raw.suhu  ?? raw.temperature);
+    const humiVal  = parseNum(raw.humi  ?? raw.humidity);
+
+    // lampu12: Arduino kirim "ON"/"OFF" atau field L12 dari versi lama
+    const lampu12 = raw.lampu12
+        || (raw.L12 === 'ACTIVE' ? 'ON' : raw.L12 === 'IDLE' ? 'OFF' : raw.L12)
+        || 'OFF';
+
+    // lampu3: ALWAYS ON di hardware — fallback ke ON
+    const lampu3  = raw.lampu3
+        || (raw.L3 === 'YES' ? 'ON' : raw.L3)
+        || 'ON';
+
+    // kipas: Arduino kirim "ON"/"OFF"
+    const kipasVal = raw.kipas
+        || (raw.fan === 'ACTIVE' ? 'ON' : raw.fan === 'IDLE' ? 'OFF' : raw.fan)
+        || 'OFF';
+
+    // motor: Arduino kirim "AKTIF"/"IDLE"
+    const motorVal = raw.motor || 'IDLE';
+
+    // modeLampu / modeKipas: Arduino kirim "AUTO" atau "MANUAL"
+    const modeLamp = raw.modeLampu || 'AUTO';
+    const modeKip  = raw.modeKipas || 'AUTO';
 
     const payload = {
         waktu:          raw.waktu          || kunci,
@@ -344,144 +329,154 @@ function prosesData(raw) {
     sensorDataList.unshift(payload);
     if (sensorDataList.length > MAKS_DATA) sensorDataList = sensorDataList.slice(0, MAKS_DATA);
 
-    logger.info(`💾 Suhu:${payload.suhu}°C Humi:${payload.humi}% L12:${payload.lampu12} Kipas:${payload.kipas} Motor:${payload.motor} State:${payload.state}`);
+    logger.info(
+        `💾 [SENSOR READ] Suhu:${payload.suhu}°C Humi:${payload.humi}% ` +
+        `L12:${payload.lampu12} L3:${payload.lampu3} Kipas:${payload.kipas} ` +
+        `Motor:${payload.motor} State:${payload.state} ` +
+        `EmergLock:${payload.emergency} SensorErr:${payload.sensorErr}`
+    );
 
-    // Failsafe check dari data sensor
     checkFailsafe(suhuVal);
-
-    // Broadcast data ke semua klien
-    broadcastSSE('data', payload);
-    if (io) io.emit('data', payload);
-
+    broadcast('data', payload);
     debouncePersistData();
     return payload;
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 10. MQTT CLIENT — publish + subscribe
-// ════════════════════════════════════════════════════════════════════
+// ── MQTT CLIENT ───────────────────────────────────────────────────────────────
 const MQTT_HOST  = process.env.MQTT_HOST;
 const MQTT_USER  = process.env.MQTT_USER;
 const MQTT_PASS  = process.env.MQTT_PASS;
-const MQTT_TOPIC = process.env.MQTT_TOPIC || 'inkubator/sensor';
-
-// Topics sesuai Arduino (TIDAK DIUBAH dari Arduino)
-const TOPIC_CMD_LAMPU = 'inkubator/cmd/lampu';
-const TOPIC_CMD_MOTOR = 'inkubator/cmd/motor';
-const TOPIC_CMD_KIPAS = 'inkubator/cmd/kipas';
-const TOPIC_STATE     = 'inkubator/state';
-const TOPIC_NOTIF     = 'inkubator/notif';
-const TOPIC_LOG       = 'inkubator/log';
 
 let mqttClientGlobal = null;
+
+// Validasi topic MQTT — topic tidak dikenal langsung WARNING
+const KNOWN_SUBSCRIBE_TOPICS = [
+    MQTT.topicSensor,
+    MQTT.topicState,
+    MQTT.topicNotif,
+    MQTT.topicLog,
+];
 
 function publishMqttCmd(device, payload) {
     if (!mqttClientGlobal || !mqttClientGlobal.connected) {
         logger.warn(`[MQTT] Tidak terhubung — command ${device} diabaikan`);
         return false;
     }
-    const topic = device === 'lampu' ? TOPIC_CMD_LAMPU
-                : device === 'kipas' ? TOPIC_CMD_KIPAS
-                : device === 'motor' ? TOPIC_CMD_MOTOR
-                : null;
-    if (!topic) { logger.warn(`[MQTT] Device tidak dikenal: ${device}`); return false; }
+
+    const topicMap = {
+        lampu: MQTT.topicCmdLampu,
+        kipas: MQTT.topicCmdKipas,
+        motor: MQTT.topicCmdMotor,
+    };
+    const topic = topicMap[device];
+    if (!topic) {
+        logger.warn(`[MQTT] Device tidak dikenal: ${device}`);
+        return false;
+    }
+
     const msg = JSON.stringify(payload);
     mqttClientGlobal.publish(topic, msg, { qos: 1 }, err => {
-        if (err) logger.error(`[MQTT] Publish ${topic} gagal: ${err.message}`);
-        else     logger.info(`[MQTT] Publish ${topic}: ${msg}`);
+        if (err) logger.error(`[MQTT PUBLISH ERROR] ${topic}: ${err.message}`);
+        else     logger.info(`[MQTT PUBLISH OK] ${topic} → ${msg}`);
     });
     return true;
 }
 
 if (MQTT_HOST && MQTT_USER && MQTT_PASS) {
     const client = mqtt.connect(`mqtts://${MQTT_HOST}:8883`, {
-        username:           MQTT_USER,
-        password:           MQTT_PASS,
-        rejectUnauthorized: true,
-        reconnectPeriod:    5000,
-        keepalive:          30,
-        connectTimeout:     10000,
+        username:            MQTT_USER,
+        password:            MQTT_PASS,
+        rejectUnauthorized:  true,
+        reconnectPeriod:     5000,
+        keepalive:           30,
+        connectTimeout:      10000,
     });
 
     client.on('connect', () => {
-        logger.info(`✅ MQTT terhubung ke ${MQTT_HOST}`);
         mqttClientGlobal = client;
-        client.subscribe([MQTT_TOPIC, TOPIC_STATE, TOPIC_NOTIF, TOPIC_LOG], { qos: 0 }, err => {
-            if (err) logger.error('Subscribe gagal:', err.message);
-            else     logger.info(`📡 Subscribe topics OK`);
+        logger.info(`[MQTT CONNECT OK] Broker: ${MQTT_HOST}`);
+
+        client.subscribe(KNOWN_SUBSCRIBE_TOPICS, { qos: 0 }, (err, granted) => {
+            if (err) {
+                logger.error('[MQTT SUBSCRIBE ERROR]', err.message);
+            } else {
+                granted.forEach(g => logger.info(`[MQTT SUBSCRIBE OK] ${g.topic} qos=${g.qos}`));
+            }
         });
     });
 
     client.on('message', (topic, message) => {
+        // Validasi topic
+        if (!KNOWN_SUBSCRIBE_TOPICS.includes(topic)) {
+            logger.warn(`[MQTT UNKNOWN TOPIC] ${topic} — pesan diabaikan`);
+            return;
+        }
+
         try {
             const parsed = JSON.parse(message.toString());
-            if (topic === MQTT_TOPIC) {
+            logger.debug(`[MQTT MESSAGE] ${topic}:`, JSON.stringify(parsed).slice(0, 120));
+
+            if (topic === MQTT.topicSensor) {
                 prosesData(parsed);
-            } else if (topic === TOPIC_STATE) {
-                // Arduino melaporkan state internal — sinkronkan ke dashboard
-                const statePayload = { arduinoState: parsed };
-                broadcastSSE('arduinoState', statePayload);
-                if (io) io.emit('arduinoState', statePayload);
-            } else if (topic === TOPIC_NOTIF) {
-                logger.warn(`[NOTIF] ${message.toString()}`);
-                broadcastSSE('notif', parsed);
-                if (io) io.emit('notif', parsed);
+
+            } else if (topic === MQTT.topicState) {
+                logger.info(`[MQTT STATE] Arduino state: ${JSON.stringify(parsed).slice(0, 80)}`);
+                broadcast('arduinoState', { arduinoState: parsed });
+
+            } else if (topic === MQTT.topicNotif) {
+                logger.warn(`[MQTT NOTIF] ${message.toString()}`);
+                broadcast('notif', parsed);
+
+            } else if (topic === MQTT.topicLog) {
+                logger.debug(`[MQTT LOG] ${message.toString()}`);
             }
+
         } catch (err) {
-            logger.error('Parse MQTT:', err.message);
+            logger.error(`[MQTT PARSE ERROR] ${topic}: ${err.message}`);
         }
     });
 
-    client.on('error',     err => logger.error('MQTT error:', err.message));
-    client.on('offline',   ()  => { logger.warn('MQTT offline'); mqttClientGlobal = null; });
-    client.on('reconnect', ()  => logger.info('MQTT reconnecting...'));
-    client.on('close',     ()  => { logger.warn('MQTT connection closed'); mqttClientGlobal = null; });
+    client.on('error',     err => logger.error(`[MQTT ERROR] ${err.message}`));
+    client.on('offline',   ()  => { logger.warn('[MQTT OFFLINE] Koneksi broker terputus'); mqttClientGlobal = null; });
+    client.on('reconnect', ()  => logger.info('[MQTT RECONNECT] Mencoba kembali ke broker...'));
+    client.on('close',     ()  => { logger.warn('[MQTT CLOSE] Koneksi ditutup'); mqttClientGlobal = null; });
+    client.on('end',       ()  => logger.warn('[MQTT END] Sesi berakhir'));
+
 } else {
-    logger.warn('MQTT tidak dikonfigurasi. Mode HTTP-only aktif.');
+    logger.warn('[WARN] MQTT tidak dikonfigurasi (MQTT_HOST/USER/PASS kosong). Mode HTTP-only aktif.');
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 11. CONTROL COMMAND PROCESSOR — inti remote control
-// ════════════════════════════════════════════════════════════════════
+// ── CONTROL COMMAND PROCESSOR ─────────────────────────────────────────────────
 function processControlCommand(clientId, device, action, source) {
-    // --- Anti-spam ---
+    // Anti-spam
     if (isSpam(clientId, device)) {
         return logCmd(device, action, source, 'REJECTED', 'anti-spam rate limit');
     }
 
-    // --- Failsafe override ---
-    if (ctrlState.failsafe && ctrlState.mode === 'AUTO') {
-        // Dalam AUTO + failsafe, hanya izinkan query state, bukan command
-        if (action !== 'AUTO') {
-            return logCmd(device, action, source, 'REJECTED', 'failsafe aktif — hanya AUTO diizinkan');
-        }
+    // Failsafe guard
+    if (ctrlState.failsafe && ctrlState.mode === CFG.modes.AUTO && action !== CFG.modes.AUTO) {
+        return logCmd(device, action, source, 'REJECTED', 'failsafe aktif — hanya AUTO diizinkan');
     }
 
-    // --- Emergency lock check (dari sensor data terakhir) ---
+    // Emergency lock guard (dari data sensor terakhir)
     const lastData = sensorDataList[0];
     if (lastData?.emergency && device === 'lampu' && action === 'ON') {
-        return logCmd(device, action, source, 'REJECTED', 'emergency lock aktif — lampu tidak bisa dinyalakan');
+        return logCmd(device, action, source, 'REJECTED', 'emergency lock aktif — lampu tidak bisa ON');
     }
 
-    // --- Proses command ---
+    // Proses command
     let mqttPayload = null;
 
     switch (device) {
         case 'lampu':
-            if (['ON', 'OFF', 'AUTO'].includes(action)) {
-                ctrlState.lampu = action;
-                mqttPayload = { state: action };
-            }
-            break;
         case 'kipas':
             if (['ON', 'OFF', 'AUTO'].includes(action)) {
-                ctrlState.kipas = action;
+                ctrlState[device] = action;
                 mqttPayload = { state: action };
             }
             break;
         case 'motor':
             if (action === 'TRIGGER') {
-                // Motor: one-shot trigger (Arduino handle durasi)
                 mqttPayload = { trigger: true };
             }
             break;
@@ -497,32 +492,29 @@ function processControlCommand(clientId, device, action, source) {
     if (device !== 'motor') {
         ctrlState.mode = (action === 'AUTO' &&
             ctrlState.lampu === 'AUTO' &&
-            ctrlState.kipas === 'AUTO') ? 'AUTO' : 'MANUAL';
+            ctrlState.kipas === 'AUTO') ? CFG.modes.AUTO : CFG.modes.MANUAL;
     }
 
     ctrlState.lastUpdateAt  = new Date().toISOString();
     ctrlState.lastUpdatedBy = source;
     persistCtrl();
 
-    // Publish ke Arduino via MQTT
+    // MQTT publish
     const mqttOk = publishMqttCmd(device, mqttPayload);
 
-    // Broadcast state baru ke semua klien
-    const ctrlPayload = { ctrlState: { ...ctrlState } };
-    broadcastSSE('ctrl', ctrlPayload);
-    if (io) io.emit('ctrl', ctrlPayload);
+    broadcast('ctrl', { ctrlState: { ...ctrlState } });
 
-    return logCmd(device, action, source, mqttOk ? 'OK' : 'OK_NO_MQTT', mqttOk ? null : 'MQTT tidak terhubung');
+    return logCmd(device, action, source,
+        mqttOk ? 'OK' : 'OK_NO_MQTT',
+        mqttOk ? null : 'MQTT tidak terhubung'
+    );
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 12. SOCKET.IO — realtime bidirectional
-// ════════════════════════════════════════════════════════════════════
+// ── SOCKET.IO ─────────────────────────────────────────────────────────────────
 if (io) {
     io.on('connection', (socket) => {
-        logger.info(`Socket.IO klien terhubung: ${socket.id}`);
+        logger.info(`[SOCKET.IO CONNECT] ${socket.id}`);
 
-        // Kirim state awal ke klien baru
         socket.emit('init', {
             running:   statusRunning,
             espOnline: espOnline(),
@@ -530,54 +522,47 @@ if (io) {
             ctrlState,
         });
 
-        // Terima command dari klien
         socket.on('control', (data) => {
             const { device, action } = data || {};
             if (!device || !action) return;
+            logger.info(`[SOCKET.IO CMD] ${socket.id} → ${device}:${action}`);
             const result = processControlCommand(socket.id, device, action, 'socket');
             socket.emit('cmdAck', result);
         });
 
-        // Mode switch
         socket.on('setMode', (data) => {
             const { mode } = data || {};
-            if (mode === 'AUTO') {
-                ctrlState.mode  = 'AUTO';
-                ctrlState.lampu = 'AUTO';
-                ctrlState.kipas = 'AUTO';
+            if (mode === CFG.modes.AUTO) {
+                ctrlState.mode  = CFG.modes.AUTO;
+                ctrlState.lampu = CFG.modes.AUTO;
+                ctrlState.kipas = CFG.modes.AUTO;
                 ctrlState.lastUpdateAt  = new Date().toISOString();
                 ctrlState.lastUpdatedBy = 'socket';
                 persistCtrl();
-                publishMqttCmd('lampu', { state: 'AUTO' });
-                publishMqttCmd('kipas', { state: 'AUTO' });
-                const payload = { ctrlState: { ...ctrlState } };
-                broadcastSSE('ctrl', payload);
-                io.emit('ctrl', payload);
+                publishMqttCmd('lampu', { state: CFG.modes.AUTO });
+                publishMqttCmd('kipas', { state: CFG.modes.AUTO });
+                broadcast('ctrl', { ctrlState: { ...ctrlState } });
                 logCmd('SYSTEM', 'SET_AUTO', 'socket', 'OK');
-                socket.emit('cmdAck', { result: 'OK', mode: 'AUTO' });
-            } else if (mode === 'MANUAL') {
-                ctrlState.mode = 'MANUAL';
+                socket.emit('cmdAck', { result: 'OK', mode: CFG.modes.AUTO });
+
+            } else if (mode === CFG.modes.MANUAL) {
+                ctrlState.mode          = CFG.modes.MANUAL;
                 ctrlState.lastUpdateAt  = new Date().toISOString();
                 ctrlState.lastUpdatedBy = 'socket';
                 persistCtrl();
-                const payload = { ctrlState: { ...ctrlState } };
-                broadcastSSE('ctrl', payload);
-                io.emit('ctrl', payload);
+                broadcast('ctrl', { ctrlState: { ...ctrlState } });
                 logCmd('SYSTEM', 'SET_MANUAL', 'socket', 'OK');
-                socket.emit('cmdAck', { result: 'OK', mode: 'MANUAL' });
+                socket.emit('cmdAck', { result: 'OK', mode: CFG.modes.MANUAL });
             }
         });
 
-        socket.on('disconnect', () => {
-            logger.debug(`Socket.IO disconnect: ${socket.id}`);
+        socket.on('disconnect', (reason) => {
+            logger.debug(`[SOCKET.IO DISCONNECT] ${socket.id} reason: ${reason}`);
         });
     });
 }
 
-// ════════════════════════════════════════════════════════════════════
-// 13. REST ENDPOINTS
-// ════════════════════════════════════════════════════════════════════
-
+// ── REST API ──────────────────────────────────────────────────────────────────
 app.get('/api/status', (_req, res) => res.json({
     running:    statusRunning,
     espOnline:  espOnline(),
@@ -603,68 +588,55 @@ app.get('/api/data', (req, res) => {
     res.json(data);
 });
 
-// Control state — GET & POST
-app.get('/api/ctrl', (_req, res) => res.json(ctrlState));
+app.get('/api/ctrl',  (_req, res)  => res.json(ctrlState));
 
 app.post('/api/ctrl', (req, res) => {
     const { device, action, clientId } = req.body || {};
     if (!device || !action) return res.status(400).json({ ok: false, reason: 'device/action wajib diisi' });
-
-    const id = clientId || req.ip;
-    const result = processControlCommand(id, device, action, 'http');
+    const result = processControlCommand(clientId || req.ip, device, action, 'http');
     res.json({ ok: result.result === 'OK' || result.result === 'OK_NO_MQTT', ...result });
 });
 
-// Mode switch via HTTP
 app.post('/api/mode', (req, res) => {
     const { mode, clientId } = req.body || {};
-    if (!['AUTO', 'MANUAL'].includes(mode)) return res.status(400).json({ ok: false });
+    if (!['AUTO', 'MANUAL'].includes(mode)) return res.status(400).json({ ok: false, reason: 'mode tidak valid' });
 
-    const id = clientId || req.ip;
-
-    if (mode === 'AUTO') {
-        ctrlState.mode  = 'AUTO';
-        ctrlState.lampu = 'AUTO';
-        ctrlState.kipas = 'AUTO';
-        publishMqttCmd('lampu', { state: 'AUTO' });
-        publishMqttCmd('kipas', { state: 'AUTO' });
+    if (mode === CFG.modes.AUTO) {
+        ctrlState.mode  = CFG.modes.AUTO;
+        ctrlState.lampu = CFG.modes.AUTO;
+        ctrlState.kipas = CFG.modes.AUTO;
+        publishMqttCmd('lampu', { state: CFG.modes.AUTO });
+        publishMqttCmd('kipas', { state: CFG.modes.AUTO });
     } else {
-        ctrlState.mode = 'MANUAL';
+        ctrlState.mode = CFG.modes.MANUAL;
     }
+
     ctrlState.lastUpdateAt  = new Date().toISOString();
-    ctrlState.lastUpdatedBy = id;
+    ctrlState.lastUpdatedBy = clientId || req.ip;
     persistCtrl();
-    const payload = { ctrlState: { ...ctrlState } };
-    broadcastSSE('ctrl', payload);
-    if (io) io.emit('ctrl', payload);
+    broadcast('ctrl', { ctrlState: { ...ctrlState } });
     logCmd('SYSTEM', `SET_${mode}`, 'http', 'OK');
     res.json({ ok: true, ctrlState });
 });
 
-// Command history
 app.get('/api/cmd-history', (_req, res) => res.json(cmdHistory));
 
-// START / STOP dashboard
 app.post('/api/control', (req, res) => {
     const { action } = req.body;
     if (action === 'start') {
-        statusRunning = true; stopOlehUser = false;
-        persistState();
-        broadcastSSE('status', { running: true, espOnline: espOnline() });
-        if (io) io.emit('status', { running: true, espOnline: espOnline() });
+        statusRunning = true; stopOlehUser = false; persistState();
+        broadcast('status', { running: true, espOnline: espOnline() });
         return res.json({ ok: true, running: true });
     }
     if (action === 'stop') {
-        statusRunning = false; stopOlehUser = true;
-        persistState();
-        broadcastSSE('status', { running: false, espOnline: espOnline() });
-        if (io) io.emit('status', { running: false, espOnline: espOnline() });
+        statusRunning = false; stopOlehUser = true; persistState();
+        broadcast('status', { running: false, espOnline: espOnline() });
         return res.json({ ok: true, running: false });
     }
-    res.status(400).json({ ok: false, message: 'Action tidak dikenal.' });
+    res.status(400).json({ ok: false, message: 'Action tidak dikenal' });
 });
 
-// POST /api/push — ESP32 HTTP direct (tanpa MQTT)
+// ESP32 HTTP push (fallback tanpa MQTT)
 app.post('/api/push', (req, res) => {
     try {
         const saved = prosesData(req.body);
@@ -675,35 +647,38 @@ app.post('/api/push', (req, res) => {
     }
 });
 
-// ════════════════════════════════════════════════════════════════════
-// 14. GRACEFUL SHUTDOWN
-// ════════════════════════════════════════════════════════════════════
+// Expose config ke frontend sebagai /shared/config.js
+app.get('/shared/config.js', (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript');
+    res.sendFile(path.join(__dirname, 'shared', 'config.js'));
+});
+
+// ── GRACEFUL SHUTDOWN ─────────────────────────────────────────────────────────
 function gracefulShutdown(signal) {
-    logger.info(`${signal} diterima — menyimpan data...`);
-    persistData();
-    persistState();
-    persistCtrl();
+    logger.info(`${signal} — menyimpan data...`);
+    persistData(); persistState(); persistCtrl();
     process.exit(0);
 }
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
-process.on('uncaughtException', err => {
-    logger.error('uncaughtException:', err.message, err.stack);
-    persistData();
-});
-process.on('unhandledRejection', reason => logger.error('unhandledRejection:', reason));
+process.on('uncaughtException',  err => { logger.error('uncaughtException:', err.stack); persistData(); });
+process.on('unhandledRejection', err => logger.error('unhandledRejection:', err));
 
-// ════════════════════════════════════════════════════════════════════
-// 15. START SERVER
-// ════════════════════════════════════════════════════════════════════
+// ── START ─────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
-const server = global._httpServer || app;
 
-server.listen(PORT, () => {
+srv.listen(PORT, () => {
     logger.info(`🚀 Server berjalan di port ${PORT}`);
-    logger.info(`📡 SSE endpoint: /api/events`);
-    logger.info(`🎮 Control endpoint: POST /api/ctrl`);
-    logger.info(`📊 Data cache: ${sensorDataList.length} entries`);
+    logger.info(`📡 SSE endpoint:      GET  /api/events`);
+    logger.info(`🎮 Control endpoint:  POST /api/ctrl`);
+    logger.info(`📊 Data cache:        ${sensorDataList.length} entries`);
+    logger.info(`⚙️  Config endpoint:  GET  /shared/config.js`);
     if (io) logger.info(`⚡ Socket.IO aktif`);
+    logger.info(`📋 MQTT Topics Subscribe:`);
+    KNOWN_SUBSCRIBE_TOPICS.forEach(t => logger.info(`   → ${t}`));
+    logger.info(`📋 MQTT Topics Publish:`);
+    logger.info(`   ← ${MQTT.topicCmdLampu}`);
+    logger.info(`   ← ${MQTT.topicCmdKipas}`);
+    logger.info(`   ← ${MQTT.topicCmdMotor}`);
 });

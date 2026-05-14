@@ -580,7 +580,17 @@
         updateTampilanUI();
     </script>
 
+    <!-- ═══════════════════════════════════════════════════════
+         URUTAN SCRIPT WAJIB — jangan diubah
+         1. shared/config.js  — konstanta global
+         2. chart.js          — inisialisasi canvas chart
+         3. api.js            — SSE + HTTP layer (harus sebelum script.js)
+         4. script.js         — main controller (subscribe ke API)
+         5. control.js        — remote control (subscribe ke API)
+    ═══════════════════════════════════════════════════════ -->
+    <script src="/shared/config.js"></script>
     <script src="chart.js"></script>
+    <script src="api.js"></script>
     <script src="script.js"></script>
     <script src="control.js"></script>
 </body>

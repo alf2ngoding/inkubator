@@ -1,0 +1,9 @@
+{
+  "mode": "AUTO",
+  "lampu": "AUTO",
+  "kipas": "AUTO",
+  "motor": "IDLE",
+  "failsafe": false,
+  "lastUpdateAt": null,
+  "lastUpdatedBy": null
+}
