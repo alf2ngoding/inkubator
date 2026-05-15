@@ -38,9 +38,16 @@
     }
 
     // ── HELPERS ───────────────────────────────────────────────────────────────
+
+    // URL Railway backend — ganti sesuai deployment kamu
+    // localStorage 'backendUrl' bisa override ini dari UI settings
+    const RAILWAY_URL = 'inkubator-production.up.railway.app';
+
     function getBaseUrl() {
         const saved = localStorage.getItem('backendUrl');
-        return (saved && saved.trim()) ? saved.replace(/\/$/, '') : '';
+        // Prioritas: localStorage (dari UI settings) → RAILWAY_URL hardcode → '' (same-origin)
+        if (saved && saved.trim()) return saved.replace(/\/$/, '');
+        return RAILWAY_URL;
     }
 
     function apiUrl(path) {

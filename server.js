@@ -277,31 +277,41 @@ function prosesData(raw) {
     if (!statusRunning) { logger.debug('⏸️  STOP — data dibuang'); return null; }
 
     // ── NORMALISASI FIELD ─────────────────────────────────────────────────────
-    // Support: Arduino v7 (suhu/humi/lampu12/kipas) + HTTP push alternatif
+    // Arduino (inkubatur.ino publishSensor) kirim field BAHASA INGGRIS:
+    //   temperature (string "37.50"), humidity (string "60.0"),
+    //   L12 "ACTIVE"/"IDLE", L3 "YES", fan "ACTIVE"/"IDLE",
+    //   motor "ACTIVE"/"IDLE", modeLampu "AUTO"/"MANUAL", modeFan "AUTO"/"MANUAL"
+
+    // suhu/humi: Arduino kirim sebagai STRING via serialized(String(...))
+    // Number("37.50") = 37.5 — parseNum handles ini dengan benar
     const suhuVal  = parseNum(raw.suhu  ?? raw.temperature);
     const humiVal  = parseNum(raw.humi  ?? raw.humidity);
 
-    // lampu12: Arduino kirim "ON"/"OFF" atau field L12 dari versi lama
+    // lampu12: Arduino kirim L12 "ACTIVE"/"IDLE" -> normalisasi ke "ON"/"OFF"
     const lampu12 = raw.lampu12
         || (raw.L12 === 'ACTIVE' ? 'ON' : raw.L12 === 'IDLE' ? 'OFF' : raw.L12)
         || 'OFF';
 
-    // lampu3: ALWAYS ON di hardware — fallback ke ON
-    const lampu3  = raw.lampu3
+    // lampu3: Arduino kirim L3 "YES" -> "ON" (hardwired ALWAYS ON)
+    const lampu3 = raw.lampu3
         || (raw.L3 === 'YES' ? 'ON' : raw.L3)
         || 'ON';
 
-    // kipas: Arduino kirim "ON"/"OFF"
+    // kipas: Arduino kirim fan "ACTIVE"/"IDLE" -> normalisasi ke "ON"/"OFF"
     const kipasVal = raw.kipas
         || (raw.fan === 'ACTIVE' ? 'ON' : raw.fan === 'IDLE' ? 'OFF' : raw.fan)
         || 'OFF';
 
-    // motor: Arduino kirim "AKTIF"/"IDLE"
-    const motorVal = raw.motor || 'IDLE';
+    // motor: Arduino kirim motor "ACTIVE"/"IDLE" -> normalisasi ke "AKTIF"/"IDLE"
+    // BUG FIX: sebelumnya raw.motor langsung dipakai tanpa convert,
+    // padahal Arduino kirim "ACTIVE" bukan "AKTIF"
+    const motorVal = raw.motor === 'ACTIVE' ? 'AKTIF'
+                   : raw.motor === 'IDLE'   ? 'IDLE'
+                   : raw.motor              || 'IDLE';
 
-    // modeLampu / modeKipas: Arduino kirim "AUTO" atau "MANUAL"
+    // modeLampu/modeKipas: Arduino kirim modeLampu & modeFan (bukan modeKipas!)
     const modeLamp = raw.modeLampu || 'AUTO';
-    const modeKip  = raw.modeKipas || 'AUTO';
+    const modeKip  = raw.modeKipas || raw.modeFan || 'AUTO';
 
     const payload = {
         waktu:          raw.waktu          || kunci,
@@ -620,6 +630,28 @@ app.post('/api/mode', (req, res) => {
 });
 
 app.get('/api/cmd-history', (_req, res) => res.json(cmdHistory));
+
+// Debug endpoint — tampilkan state koneksi MQTT & data terakhir
+app.get('/api/debug', (_req, res) => res.json({
+    mqtt: {
+        connected:   mqttClientGlobal?.connected ?? false,
+        host:        process.env.MQTT_HOST || '(tidak di-set)',
+        userSet:     !!process.env.MQTT_USER,
+        passSet:     !!process.env.MQTT_PASS,
+        topics:      KNOWN_SUBSCRIBE_TOPICS,
+    },
+    data: {
+        count:       sensorDataList.length,
+        lastEntry:   sensorDataList[0] || null,
+        lastDataAt:  waktuDataTerakhir,
+        espOnline:   espOnline(),
+    },
+    server: {
+        uptime:      process.uptime(),
+        sseClients:  sseClients.size,
+        statusRunning,
+    },
+}));
 
 app.post('/api/control', (req, res) => {
     const { action } = req.body;
