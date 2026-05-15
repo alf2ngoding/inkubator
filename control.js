@@ -87,10 +87,10 @@ loadPersistedCtrl();
 
 // ─── SOCKET.IO CONNECTION ─────────────────────────────────────────────────────
 function connectSocket() {
-    // Paksa HTTP fallback — Socket.IO tidak kompatibel dengan Railway/Vercel
+    // Paksa HTTP fallback — Socket.IO tidak kompatibel dengan Railway
     ctrlLogger.info('Menggunakan HTTP + SSE fallback');
     startHttpFallback();
-    updateConnStatus(true); // tampilkan sebagai connected
+    updateConnStatus(true);
     return;
 
     // eslint-disable-next-line no-unreachable
@@ -726,7 +726,7 @@ function buildControlPanel() {
 }
 
 // ─── SYSTEM STATUS POLLING (ringan) ──────────────────────────────────────────
-setInterval(async () => {
+async function pollSystemStatus() {
     try {
         const res = await fetch(getApiUrl('/api/status') + '?t=' + Date.now());
         if (!res.ok) return;
@@ -748,7 +748,8 @@ setInterval(async () => {
         if (data.ctrlState) syncCtrlState(data.ctrlState);
 
     } catch {}
-}, 10000);
+}
+// Dijalankan dari init() setelah panel ter-render
 
 // ─── SSE SUBSCRIPTION (subscribe ke event ctrl dari server) ──────────────────
 function subscribeSSECtrl() {
@@ -784,6 +785,12 @@ function init() {
             if (el) el.textContent = `${cmdLog[0].device}:${cmdLog[0].action}`;
         }
     }, 2000);
+
+    // Poll status segera setelah panel render
+    setTimeout(() => {
+        pollSystemStatus();
+        setInterval(pollSystemStatus, 5000);
+    }, 500);
 
     ctrlLogger.info('✅ Remote Control System v2.0 initialized');
 }
