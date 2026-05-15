@@ -1,52 +1,31 @@
 /**
- * api.js — SSE + HTTP API Layer v3.0
- * ====================================
- * Layer komunikasi tunggal antara frontend dan server.
- * Dimuat SEBELUM script.js dan control.js.
- *
- * Arsitektur:
- *   1. SSE (Server-Sent Events) → realtime push dari server
- *   2. HTTP polling fallback → otomatis aktif saat SSE putus
- *   3. Event bus sederhana → script.js & control.js subscribe di sini
- *
- * Events yang di-emit:
- *   'data'         → payload sensor baru (dari SSE event: data)
- *   'status'       → { running, espOnline }
- *   'ctrl'         → { ctrlState }
- *   'notif'        → { alert, level }
- *   'arduinoState' → { arduinoState }
- *   'connected'    → SSE terhubung
- *   'disconnected' → SSE putus
- *
- * Tidak ada polling ganda — hanya satu sumber data yang aktif.
- *
- * Sinkronisasi dengan server.js:
- *   broadcastSSE('data', payload)    → event: data
- *   broadcastSSE('status', payload)  → event: status
- *   broadcastSSE('ctrl', payload)    → event: ctrl
- *   broadcastSSE('notif', payload)   → event: notif
- *   broadcastSSE('arduinoState', ..) → event: arduinoState
+ * api.js — SSE + HTTP API Layer v3.1 (FIXED)
+ * ============================================
+ * FIX v3.1:
+ *   - Auto-detect URL: localhost → pakai origin (port 3000), selain itu → Railway
+ *   - Ini penyebab utama data tidak masuk: sebelumnya selalu hardcode Railway
+ *     meski server berjalan di localhost
  */
 
 (function () {
     'use strict';
 
-    // ── GUARD ─────────────────────────────────────────────────────────────────
     if (window.API) {
         console.warn('[API] api.js sudah dimuat sebelumnya — skip');
         return;
     }
 
-    // ── HELPERS ───────────────────────────────────────────────────────────────
-
-    // URL Railway backend — ganti sesuai deployment kamu
-    // localStorage 'backendUrl' bisa override ini dari UI settings
-    const RAILWAY_URL = 'inkubator-production.up.railway.app';
+    // ── BASE URL: auto-detect ─────────────────────────────────────────────────
+    // Jika berjalan di localhost (dev), pakai origin sendiri.
+    // Jika di-deploy (Railway / domain lain), pakai URL Railway.
+    const RAILWAY_URL = 'https://inkubator-production.up.railway.app';
 
     function getBaseUrl() {
-        const saved = localStorage.getItem('backendUrl');
-        // Prioritas: localStorage (dari UI settings) → RAILWAY_URL hardcode → '' (same-origin)
-        if (saved && saved.trim()) return saved.replace(/\/$/, '');
+        const host = window.location.hostname;
+        if (host === 'localhost' || host === '127.0.0.1' || host.startsWith('192.168.')) {
+            // Dev mode: server jalan lokal
+            return window.location.origin;
+        }
         return RAILWAY_URL;
     }
 
@@ -55,7 +34,7 @@
     }
 
     // ── EVENT BUS ─────────────────────────────────────────────────────────────
-    const _listeners = {};  // eventName → [fn]
+    const _listeners = {};
 
     function on(event, fn) {
         if (!_listeners[event]) _listeners[event] = [];
@@ -100,16 +79,14 @@
             return;
         }
 
-        // ── SSE OPEN ──────────────────────────────────────────────────────────
         _sseSource.onopen = () => {
             _sseConnected   = true;
             _reconnectDelay = 2000;
-            console.log('[API] SSE terhubung');
+            console.log('[API] SSE terhubung ke:', getBaseUrl());
             emit('connected', null);
             stopPollingFallback();
         };
 
-        // ── SSE ERROR ─────────────────────────────────────────────────────────
         _sseSource.onerror = (e) => {
             _sseConnected = false;
             console.warn('[API] SSE error — reconnect dalam', _reconnectDelay, 'ms');
@@ -126,43 +103,32 @@
             _reconnectDelay = Math.min(_reconnectDelay * 2, MAX_RECONNECT_DELAY);
         };
 
-        // ── NAMED EVENTS dari server ──────────────────────────────────────────
-
-        // Init saat pertama connect
         _sseSource.addEventListener('init', (e) => {
             try {
                 const d = JSON.parse(e.data);
                 console.log('[API] SSE init:', d);
-
                 if (d.running !== undefined) {
                     if (!window._toggleBusy) window.dashboardRunning = d.running;
                     window.espSedangOnline = d.espOnline ?? false;
                     emit('status', { running: d.running, espOnline: d.espOnline });
                 }
-                if (d.lastData) {
-                    emit('data', d.lastData);
-                }
-                if (d.ctrlState) {
-                    emit('ctrl', { ctrlState: d.ctrlState });
-                }
+                if (d.lastData) emit('data', d.lastData);
+                if (d.ctrlState) emit('ctrl', { ctrlState: d.ctrlState });
             } catch (err) {
                 console.error('[API] Parse SSE init gagal:', err.message);
             }
         });
 
-        // Data sensor realtime
         _sseSource.addEventListener('data', (e) => {
             try {
                 const payload = JSON.parse(e.data);
                 emit('data', payload);
-                // Alias untuk kompatibilitas script.js lama
                 emit('newData', payload);
             } catch (err) {
                 console.error('[API] Parse SSE data gagal:', err.message);
             }
         });
 
-        // Status ESP / server
         _sseSource.addEventListener('status', (e) => {
             try {
                 const payload = JSON.parse(e.data);
@@ -175,7 +141,6 @@
             }
         });
 
-        // Control state update
         _sseSource.addEventListener('ctrl', (e) => {
             try {
                 const payload = JSON.parse(e.data);
@@ -185,7 +150,6 @@
             }
         });
 
-        // Notif dari Arduino
         _sseSource.addEventListener('notif', (e) => {
             try {
                 const payload = JSON.parse(e.data);
@@ -195,7 +159,6 @@
             }
         });
 
-        // Arduino internal state
         _sseSource.addEventListener('arduinoState', (e) => {
             try {
                 const payload = JSON.parse(e.data);
@@ -210,15 +173,11 @@
     function startPollingFallback() {
         if (_pollingActive) return;
         _pollingActive = true;
-        console.log('[API] Polling fallback aktif');
+        console.log('[API] Polling fallback aktif, target:', getBaseUrl());
 
         async function pollOnce() {
-            if (_sseConnected) {
-                stopPollingFallback();
-                return;
-            }
+            if (_sseConnected) { stopPollingFallback(); return; }
 
-            // Poll data
             try {
                 const res = await fetch(apiUrl('/api/data') + '?t=' + Date.now());
                 if (res.ok) {
@@ -231,7 +190,6 @@
                 }
             } catch {}
 
-            // Poll status
             try {
                 const res = await fetch(apiUrl('/api/status') + '?t=' + Date.now());
                 if (res.ok) {
@@ -246,7 +204,7 @@
         }
 
         _pollingTimer = setInterval(pollOnce, 2000);
-        pollOnce(); // poll langsung
+        pollOnce();
     }
 
     function stopPollingFallback() {
@@ -300,9 +258,7 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ device, action, clientId }),
             });
-            const data = await res.json();
-            console.log('[API] sendControl result:', data);
-            return data;
+            return await res.json();
         } catch (e) {
             console.error('[API] sendControl gagal:', e.message);
             return { ok: false, reason: e.message };
@@ -316,56 +272,36 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ mode, clientId }),
             });
-            const data = await res.json();
-            console.log('[API] setMode result:', data);
-            return data;
+            return await res.json();
         } catch (e) {
             console.error('[API] setMode gagal:', e.message);
             return { ok: false, reason: e.message };
         }
     }
 
-    // ── VALIDASI TOPIC MQTT ───────────────────────────────────────────────────
-    // Dipakai untuk validasi payload dari server sebelum diproses UI
     const VALID_TOPICS = [
-        'inkubator/sensor',
-        'inkubator/state',
-        'inkubator/notif',
-        'inkubator/log',
-        'inkubator/cmd/lampu',
-        'inkubator/cmd/kipas',
-        'inkubator/cmd/motor',
+        'inkubator/sensor', 'inkubator/state', 'inkubator/notif',
+        'inkubator/log', 'inkubator/cmd/lampu', 'inkubator/cmd/kipas', 'inkubator/cmd/motor',
     ];
 
-    function isValidTopic(topic) {
-        return VALID_TOPICS.includes(topic);
-    }
+    function isValidTopic(topic) { return VALID_TOPICS.includes(topic); }
 
     // ── PUBLIC API ────────────────────────────────────────────────────────────
     window.API = {
-        on,
-        off,
-        emit,
-        fetchData,
-        fetchStatus,
-        fetchLatest,
-        sendControl,
-        setMode,
+        on, off, emit,
+        fetchData, fetchStatus, fetchLatest,
+        sendControl, setMode,
         isSSEConnected: () => _sseConnected,
         isPollingActive: () => _pollingActive,
-        getBaseUrl,
-        apiUrl,
-        isValidTopic,
+        getBaseUrl, apiUrl, isValidTopic,
         reconnect: connectSSE,
     };
 
-    // ── INIT ──────────────────────────────────────────────────────────────────
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', connectSSE);
     } else {
         connectSSE();
     }
 
-    console.log('[API] api.js v3.0 loaded');
-
+    console.log('[API] api.js v3.1 loaded — baseUrl:', getBaseUrl());
 })();

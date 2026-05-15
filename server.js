@@ -332,6 +332,9 @@ function prosesData(raw) {
         relayStuck:     raw.relayStuck     ?? false,
         cooldown:       raw.cooldown       ?? false,
         sdStatus:       raw.sd_status      || '--',
+        sdTotalMb:      parseNum(raw.sd_total_mb ?? raw.sdTotalMb),
+        sdUsedMb:       parseNum(raw.sd_used_mb  ?? raw.sdUsedMb),
+        sdFreeMb:       parseNum(raw.sd_free_mb  ?? raw.sdFreeMb),
         _ts:            kunci,
         _serverTs:      Date.now(),
     };
@@ -343,7 +346,7 @@ function prosesData(raw) {
         `💾 [SENSOR READ] Suhu:${payload.suhu}°C Humi:${payload.humi}% ` +
         `L12:${payload.lampu12} L3:${payload.lampu3} Kipas:${payload.kipas} ` +
         `Motor:${payload.motor} State:${payload.state} ` +
-        `EmergLock:${payload.emergency} SensorErr:${payload.sensorErr}`
+        `EmergLock:${payload.emergency} SensorErr:${payload.sensorErr} SD:${payload.sdStatus}`
     );
 
     checkFailsafe(suhuVal);

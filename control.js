@@ -100,10 +100,7 @@ function connectSocket() {
         return;
     }
 
-    const serverUrl = (function() {
-        const saved = localStorage.getItem('backendUrl');
-        return (saved && saved.trim()) ? saved.replace(/\/$/, '') : window.location.origin;
-    })();
+    const serverUrl = 'https://inkubator-production.up.railway.app';
 
     ctrlLogger.info('Socket.IO connecting:', serverUrl);
 
@@ -204,8 +201,7 @@ function stopHttpFallback() {
 
 function getApiUrl(path) {
     if (typeof window.getApiUrl === 'function') return window.getApiUrl(path);
-    const saved = localStorage.getItem('backendUrl');
-    return (saved && saved.trim()) ? saved.replace(/\/$/, '') + path : path;
+    return 'https://inkubator-production.up.railway.app' + path;
 }
 
 // ─── STATE SYNC ───────────────────────────────────────────────────────────────
@@ -667,7 +663,7 @@ function buildControlPanel() {
                     <span class="ctrl-status-dot off" id="ctrl-dot-motor"></span>
                 </div>
                 <div style="font-size:10px;color:#555;letter-spacing:1px;margin-bottom:4px;">
-                    Jadwal auto: tiap 3 jam · 12.5 detik
+                    Jadwal auto: tiap 3 jam · 13 detik
                 </div>
                 <button class="ctrl-btn-trigger" id="ctrl-btn-motor-trigger" disabled
                     onclick="window._ctrlMotorTrigger()">

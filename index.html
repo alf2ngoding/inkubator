@@ -12,16 +12,11 @@
     <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
 
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <!-- Socket.IO client — loaded dari server (graceful fallback jika tidak tersedia) -->
+    <!-- Socket.IO client — loaded dari Railway server -->
     <script>
-        // Coba load socket.io dari server, fallback gracefully
         (function() {
             var script = document.createElement('script');
-            var base = (function() {
-                var s = localStorage.getItem('backendUrl');
-                return (s && s.trim()) ? s.replace(/\/$/, '') : '';
-            })();
-            script.src = base + '/socket.io/socket.io.js';
+            script.src = 'https://inkubator-production.up.railway.app/socket.io/socket.io.js';
             script.onerror = function() { window._socketIoFailed = true; };
             document.head.appendChild(script);
         })();
@@ -32,14 +27,15 @@
          Ini wajib agar window.getApiUrl tersedia saat toggleStartStop() dipanggil.
     ═══════════════════════════════════════════════════════════════════ -->
     <script>
-        window.dashboardRunning   = false;
+        window.dashboardRunning   = true;
         window.espSedangOnline    = false;
         window.lastSensorData     = null;
         window.lastSensorDataTime = 0;
 
+        // URL backend Railway — hardcoded
+        var BACKEND_URL = 'https://inkubator-production.up.railway.app';
         window.getApiUrl = function(path) {
-            const saved = localStorage.getItem('backendUrl');
-            return (saved && saved.trim()) ? saved.replace(/\/$/, '') + path : path;
+            return BACKEND_URL + path;
         };
 
         window._toggleBusy = false;
@@ -270,15 +266,6 @@
                     <span id="label-start-stop">START</span>
                 </button>
 
-                <div class="nav-divider"></div>
-                <button onclick="document.getElementById('ngrok-panel').classList.toggle('open')" style="
-                    background:transparent; border:1px solid rgba(255,255,255,0.2);
-                    color:rgba(255,255,255,0.5); padding:7px 10px; border-radius:4px;
-                    cursor:pointer; font-size:14px; font-family:'Space Mono',monospace;
-                    transition:all 0.3s;
-                " onmouseover="this.style.color='#fff';this.style.borderColor='#fff'"
-                   onmouseout="this.style.color='rgba(255,255,255,0.5)';this.style.borderColor='rgba(255,255,255,0.2)'">⚙</button>
-
                 <button class="btn-check-data" onclick="cekFullData()">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
@@ -289,34 +276,6 @@
         </div>
     </nav>
 
-    <!-- Panel backend URL -->
-    <div id="ngrok-panel" style="
-        display:none; position:fixed; top:72px; right:20px; z-index:2000;
-        background:#0d0d0d; border:1px solid #2a2a2a; border-radius:10px;
-        padding:16px 18px; width:min(340px, calc(100vw - 32px)); box-shadow:0 8px 32px rgba(0,0,0,0.6);
-        font-family:'Space Mono',monospace;
-    ">
-        <div style="font-size:10px; color:#555; margin-bottom:8px; letter-spacing:1px;">
-            BACKEND URL — kosongkan untuk localhost
-        </div>
-        <div style="display:flex; gap:8px;">
-            <input id="input-backend-url" type="text" placeholder="https://xxxx.railway.app"
-                autocomplete="off" spellcheck="false" style="
-                flex:1; padding:7px 10px; border-radius:5px; border:1px solid #2a2a2a;
-                background:#1a1a1a; color:#ccc; font-family:'Space Mono',monospace;
-                font-size:11px; outline:none;
-            "/>
-            <button onclick="simpanBackendUrl()" style="
-                padding:7px 12px; border-radius:5px; border:1px solid #3b82f6;
-                background:transparent; color:#3b82f6; font-family:'Space Mono',monospace;
-                font-size:10px; cursor:pointer;
-            ">Simpan</button>
-        </div>
-        <div id="ngrok-status" style="margin-top:8px; font-size:10px; color:#555;"></div>
-    </div>
-    <style>
-        #ngrok-panel.open { display:block !important; }
-    </style>
 
     <div class="container-utama">
 
@@ -437,54 +396,85 @@
             </div>
         </section>
 
-        <!-- ══ DATA LOGGING TABLE ════════════════════════════════════ -->
-        <header style="margin-top: 40px; margin-bottom: 25px;">
-            <h2 style="
-                display: flex;
-                align-items: baseline;
-                gap: 15px;
-                font-size: clamp(1.2rem, 4vw, 2rem);
-                font-weight: bold;
-                letter-spacing: 3px;
-                line-height: 1;
-                text-transform: uppercase;
-                flex-wrap: wrap;
-            ">
-                <span>DATA LOGGING</span>
-                <span class="sub-text" style="
-                    font-size: clamp(0.65rem, 1.5vw, 0.9rem);
-                    color: #888;
-                    letter-spacing: 1px;
-                    font-weight: normal;
-                    text-transform: none;
-                ">LIVE DATABASE · UPDATE TIAP 15 DETIK · MAX 500 DATA · LOG SD + GSHEETS TIAP 10 MENIT</span>
-            </h2>
-        </header>
+        <!-- ── DATA LOGGING SECTION ─────────────────────────────────── -->
+        <section class="section-logging" style="margin-top: 40px;">
 
-        <div class="table-wrapper">
-            <table>
-                <thead>
-                    <tr>
-                        <th>WAKTU</th>
-                        <th>SUHU (°C)</th>
-                        <th>HUMI (%)</th>
-                        <th>LAMPU 1+2</th>
-                        <th>LAMPU 3</th>
-                        <th>KIPAS</th>
-                        <th>MOTOR</th>
-                        <th>STATE</th>
-                    </tr>
-                </thead>
-                <tbody id="data-container">
-                    <tr>
-                        <td colspan="8" style="padding: 100px; color: #888; border: 1px solid #ffffff; text-align: center;">
-                            Menghubungkan ke server... <br>
-                            (Pastikan node server.js sudah dijalankan)
-                        </td>
-                    </tr>
-                </tbody>
-            </table>
-        </div>
+            <div class="logging-header">
+                <div class="logging-title-wrap">
+                    <h2>DATA LOGGING</h2>
+                    <p class="logging-subtitle">
+                        LIVE DATABASE &middot; MAX <strong>50</strong> DATA (FIFO) &middot;
+                        <span id="tableRowCount">0/50</span> BARIS
+                    </p>
+                </div>
+
+                <!-- Interval selector -->
+                <div class="logging-controls">
+                    <label class="ctrl-label" for="tableIntervalSelect">INTERVAL TABEL</label>
+                    <select id="tableIntervalSelect" class="ctrl-select"></select>
+                </div>
+            </div>
+
+            <!-- Tabel data -->
+            <div class="table-wrap">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>WAKTU</th>
+                            <th>SUHU (°C)</th>
+                            <th>HUMI (%)</th>
+                            <th>LAMPU 1+2</th>
+                            <th>LAMPU 3</th>
+                            <th>KIPAS</th>
+                            <th>MOTOR</th>
+                            <th>STATE</th>
+                        </tr>
+                    </thead>
+                    <tbody id="dataTableBody">
+                        <tr>
+                            <td colspan="8" style="text-align:center;color:#555;padding:40px 0;font-family:'Space Mono',monospace;font-size:12px;">
+                                Menghubungkan ke server...<br>
+                                <span style="color:#333">(Pastikan node server.js sudah dijalankan)</span>
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- ── DOWNLOAD CSV ───────────────────────────────────────── -->
+            <div class="download-panel">
+                <h3 class="download-title">DOWNLOAD DATA CSV</h3>
+
+                <div class="download-form">
+                    <div class="dl-group">
+                        <label class="ctrl-label">TANGGAL MULAI</label>
+                        <input type="date" id="dlStartDate" class="ctrl-input">
+                    </div>
+                    <div class="dl-group">
+                        <label class="ctrl-label">TANGGAL AKHIR</label>
+                        <input type="date" id="dlEndDate" class="ctrl-input">
+                    </div>
+                    <div class="dl-group">
+                        <label class="ctrl-label">JAM MULAI (0–23)</label>
+                        <input type="number" id="dlStartHour" class="ctrl-input" min="0" max="23" placeholder="0">
+                    </div>
+                    <div class="dl-group">
+                        <label class="ctrl-label">JAM AKHIR (0–23)</label>
+                        <input type="number" id="dlEndHour" class="ctrl-input" min="0" max="23" placeholder="23">
+                    </div>
+
+                    <button id="btnDownloadCSV" class="btn-download">
+                        ⬇ Download CSV
+                    </button>
+                </div>
+
+                <p class="download-note">
+                    Kosongkan semua field untuk download seluruh data yang tersimpan di server.
+                    Format CSV kompatibel dengan Excel (UTF-8 BOM).
+                </p>
+            </div>
+
+        </section>
     </div>
 
     <script>
@@ -550,31 +540,6 @@
                 if (btn) btn.disabled = false;
             }
         }
-
-        function simpanBackendUrl() {
-            const url    = document.getElementById('input-backend-url').value.trim();
-            const status = document.getElementById('ngrok-status');
-            if (url === '') {
-                localStorage.removeItem('backendUrl');
-                status.textContent = '✓ Dihapus — pakai localhost';
-            } else {
-                localStorage.setItem('backendUrl', url);
-                status.textContent = '✓ Tersimpan: ' + url;
-            }
-            status.style.color = '#22c55e';
-            setTimeout(() => {
-                document.getElementById('ngrok-panel').classList.remove('open');
-                status.style.color = '#555';
-            }, 1500);
-        }
-
-        window.addEventListener('load', function() {
-            const saved = localStorage.getItem('backendUrl');
-            if (saved) {
-                document.getElementById('input-backend-url').value = saved;
-                document.getElementById('ngrok-status').textContent = 'URL aktif: ' + saved;
-            }
-        });
 
         window.updateTampilanUI = updateTampilanUI;
         updateTampilanUI();

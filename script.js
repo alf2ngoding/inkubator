@@ -1,404 +1,377 @@
 /**
- * script.js — Main Frontend Controller v7.1 (REFACTORED)
- * ========================================================
- * Perubahan dari v7.0:
- *   - Tidak ada polling sendiri — semua data dari window.API (api.js)
- *   - Konstanta dari INK_CONFIG (shared/config.js)
- *   - fetchData / fetchStatus dihapus — sudah di api.js
- *   - _grafikSudahPushNull diperbaiki (scope benar)
- *   - Debounce renderTabel — tidak rebuild DOM tiap frame
- *   - Graceful degradasi jika elemen UI tidak ada
+ * script.js — Dashboard Inkubator v4.0
+ * ======================================
+ * FIXES & FEATURES:
+ *   [FIX]  Data tidak masuk tabel → subscribe API 'data' event dengan benar
+ *   [FIX]  "Menghubungkan..." tidak hilang → handle 'connected' event
+ *   [NEW]  Tabel max 50 baris, FIFO (data lama dibuang otomatis)
+ *   [NEW]  Interval masuk data ke tabel: bisa diset (15s, 30s, 1m, 2m, 5m)
+ *   [NEW]  Download CSV dengan filter tanggal + range jam
  *
- * Sinkronisasi dengan inkubator_v7.ino & server.js:
- *   Field sensor: waktu, suhu, humi, lampu12, lampu3, kipas, motor,
- *                 modeLampu, modeKipas, state, emergency, sensorErr,
- *                 sensorFailsafe, rtcOK, trendAlarm, relayStuck, cooldown
- *
- * Urutan muat: api.js → shared/config.js → script.js → control.js
+ * Bergantung pada: api.js (dimuat lebih dulu), chart.js (Chart instance: window.myChart)
  */
 
-// ── GUARD ─────────────────────────────────────────────────────────────────────
-if (window._scriptInitialized) {
-    console.warn('[SCRIPT] script.js sudah dimuat — skip');
-} else {
-    window._scriptInitialized = true;
+(function () {
+    'use strict';
 
-// ── LOGGER ────────────────────────────────────────────────────────────────────
-const log = {
-    info:  (...a) => console.log ('[SCRIPT]',  ...a),
-    warn:  (...a) => console.warn('[SCRIPT]',  ...a),
-    error: (...a) => console.error('[SCRIPT]', ...a),
-    debug: (...a) => {}, // aktifkan: console.log('[SCRIPT:debug]', ...a)
-};
+    // ── KONSTANTA ─────────────────────────────────────────────────────────────
+    const MAX_TABLE_ROWS  = 50;
+    const MAX_CHART_PTS   = 300;
 
-// ── CONFIG FALLBACK ───────────────────────────────────────────────────────────
-// Jika shared/config.js belum dimuat, gunakan nilai hardcode
-const CFG = window.INK_CONFIG || {
-    timing: { espTimeoutMs: 20000, chartMaxPoints: 300, maxTableRows: 100 },
-    stateColors: {
-        SENSOR_FAILSAFE: '#ef4444', EMERGENCY: '#ef4444',
-        SENSOR_ERR: '#eab308', STARTUP: '#8a9099', MANUAL: '#3b82f6',
-        COOLING: '#14b8a6', STABLE: '#22c55e',
-        HEATING_MILD: '#f97316', HEATING_STRONG: '#f97316',
-    },
-};
+    // ── STATE ─────────────────────────────────────────────────────────────────
+    let tableBuffer = [];          // Array data untuk tabel, max 50
+    let tableIntervalSec = 15;     // Interval default sesuai sensor Arduino
+    let lastTableUpdate  = 0;      // Timestamp last row ditambah
 
-// ── PERSISTENCE ───────────────────────────────────────────────────────────────
-const Store = {
-    get:    (k, fb = null) => { try { const v = localStorage.getItem(k); return v !== null ? JSON.parse(v) : fb; } catch { return fb; } },
-    set:    (k, v)         => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
-    remove: (k)            => { try { localStorage.removeItem(k); } catch {} },
-};
-
-// ── STATE ─────────────────────────────────────────────────────────────────────
-const TIMEOUT_ESP_MS     = CFG.timing.espTimeoutMs || 20000;
-const CHART_MAX_POINTS   = CFG.timing.chartMaxPoints || 300;
-const MAKS_DATA_TABEL    = CFG.timing.maxTableRows || 100;
-
-let dataSuhuTerakhir        = { dht: null };
-let waktuDataTerakhirGrafik = '';
-let waktuTerimaDataBaru     = 0;
-let pertamaKaliLoad         = true;
-let _grafikSudahPushNull    = false;
-
-let waktuDataValidTerakhir  = Store.get('lastValidTs', 0);
-
-let fifoTabel              = [];
-let waktuDataTabelTerakhir = '';
-
-// ── ESP ONLINE CHECK ──────────────────────────────────────────────────────────
-function espSedangOnline() {
-    return window.espSedangOnline === true ||
-           (waktuDataValidTerakhir > 0 &&
-            Date.now() - waktuDataValidTerakhir < TIMEOUT_ESP_MS);
-}
-
-// ── API EVENT HANDLERS ────────────────────────────────────────────────────────
-function initAPIHandlers() {
-    if (!window.API) {
-        log.warn('window.API tidak tersedia — pastikan api.js dimuat lebih dulu');
-        return;
+    // ── WAIT UNTUK API ────────────────────────────────────────────────────────
+    function waitAPI(cb) {
+        if (window.API) { cb(); return; }
+        document.addEventListener('DOMContentLoaded', () => {
+            const t = setInterval(() => {
+                if (window.API) { clearInterval(t); cb(); }
+            }, 50);
+        });
     }
 
-    // Data sensor baru (SSE push)
-    API.on('data', (payload) => {
-        log.debug('SSE data:', payload?.suhu);
-        _handleDataPayload(payload);
-    });
-
-    // Array data (polling fallback)
-    API.on('dataArray', (dataArr) => {
-        if (!Array.isArray(dataArr) || dataArr.length === 0) return;
-        _handleDataArray(dataArr);
-    });
-
-    // Status ESP/server
-    API.on('status', (status) => {
-        log.info('Status:', status.running, 'ESP:', status.espOnline);
-        if (!status.espOnline) {
-            setBubbleOffline();
+    // ── UTILITY ───────────────────────────────────────────────────────────────
+    function fmtSuhu(v) {
+        if (v === null || v === undefined || isNaN(v)) return '--';
+        return parseFloat(v).toFixed(1);
+    }
+    function fmtHumi(v) {
+        if (v === null || v === undefined || isNaN(v)) return '--';
+        return parseFloat(v).toFixed(1);
+    }
+    function badgeClass(val, type) {
+        if (type === 'lampu' || type === 'kipas') {
+            return val === 'ON' ? 'badge-on' : 'badge-off';
         }
-        if (typeof window.updateTampilanUI === 'function') {
-            window.updateTampilanUI();
+        if (type === 'motor') {
+            return val === 'AKTIF' ? 'badge-on' : 'badge-off';
         }
-    });
-
-    API.on('connected', () => {
-        log.info('✅ SSE terhubung');
-    });
-
-    API.on('disconnected', () => {
-        log.warn('⚠️  SSE putus');
-    });
-}
-
-// ── HANDLE DATA ───────────────────────────────────────────────────────────────
-function _handleDataPayload(item) {
-    if (!item) return;
-
-    // Update global untuk kompatibilitas
-    window.lastSensorData = window.lastSensorData || [];
-    if (!Array.isArray(window.lastSensorData)) window.lastSensorData = [];
-    window.lastSensorData = [
-        item,
-        ...window.lastSensorData.filter(d => d.waktu !== item.waktu)
-    ].slice(0, 500);
-    window.lastSensorDataTime = Date.now();
-
-    updateBubble(window.lastSensorData);
-
-    // Append ke tabel hanya jika data baru
-    if (item.waktu !== waktuDataTabelTerakhir) {
-        waktuDataTabelTerakhir = item.waktu;
-        _appendTabel(item);
+        return 'badge-off';
     }
-}
-
-function _handleDataArray(dataArr) {
-    if (!Array.isArray(dataArr) || dataArr.length === 0) return;
-    window.lastSensorData     = dataArr;
-    window.lastSensorDataTime = Date.now();
-    updateBubble(dataArr);
-    updateTabel(dataArr);
-}
-
-// ── UPDATE BUBBLE ─────────────────────────────────────────────────────────────
-function updateBubble(data) {
-    if (!data || data.length === 0) { setBubbleOffline(); return; }
-
-    const item = data[0];
-    const suhu = Number(item.suhu || 0);
-    const humi = Number(item.humi || 0);
-
-    if (item.waktu !== waktuDataTerakhirGrafik) {
-        waktuDataValidTerakhir  = Date.now();
-        waktuDataTerakhirGrafik = item.waktu;
-        Store.set('lastValidTs', waktuDataValidTerakhir);
-        pertamaKaliLoad      = false;
-        dataSuhuTerakhir.dht = suhu.toFixed(2);
-        waktuTerimaDataBaru  = Date.now();
-        _grafikSudahPushNull = false;
-        log.debug(`Data baru suhu=${suhu} humi=${humi} state=${item.state}`);
+    function stateColor(state) {
+        const map = {
+            RELAY_STUCK: '#ef4444', SENSOR_FAILSAFE: '#ef4444', EMERGENCY: '#ef4444',
+            TREND_ALARM: '#eab308', SENSOR_ERR: '#eab308', STARTUP: '#8a9099',
+            MANUAL: '#3b82f6', COOLDOWN: '#14b8a6', COOLING: '#14b8a6',
+            STABLE: '#22c55e', HEATING_MILD: '#f97316', HEATING_STRONG: '#f97316',
+        };
+        return map[state] || '#666';
     }
 
-    const aktif = espSedangOnline() && waktuDataValidTerakhir > 0;
-    if (aktif) {
-        const dhtElem = document.getElementById('bubble-dht');
-        const humElem = document.getElementById('bubble-hum');
-        if (dhtElem) dhtElem.textContent = suhu.toFixed(2);
-        if (humElem) humElem.textContent = humi.toFixed(1);
-    } else {
-        setBubbleOffline();
+    // ── TABEL ─────────────────────────────────────────────────────────────────
+    function renderTable() {
+        const tbody = document.getElementById('dataTableBody');
+        if (!tbody) return;
+
+        if (tableBuffer.length === 0) {
+            tbody.innerHTML = `
+                <tr>
+                    <td colspan="8" style="text-align:center;color:#555;padding:40px 0;font-family:'Space Mono',monospace;font-size:12px;">
+                        Menunggu data dari Arduino...
+                    </td>
+                </tr>`;
+            return;
+        }
+
+        tbody.innerHTML = tableBuffer.map((d, i) => {
+            const isNew = i === 0;
+            return `<tr class="${isNew ? 'row-new' : ''}">
+                <td>${d.waktu || '--'}</td>
+                <td>${fmtSuhu(d.suhu)} °C</td>
+                <td>${fmtHumi(d.humi)} %</td>
+                <td><span class="badge ${badgeClass(d.lampu12, 'lampu')}">${d.lampu12 || '--'}</span></td>
+                <td><span class="badge ${badgeClass(d.lampu3, 'lampu')}">${d.lampu3 || '--'}</span></td>
+                <td><span class="badge ${badgeClass(d.kipas, 'kipas')}">${d.kipas || '--'}</span></td>
+                <td><span class="badge ${badgeClass(d.motor, 'motor')}">${d.motor || '--'}</span></td>
+                <td><span class="state-badge" style="color:${stateColor(d.state)}">${d.state || '--'}</span></td>
+            </tr>`;
+        }).join('');
     }
 
-    updateAktuatorUI(item);
-}
+    function addTableRow(data) {
+        const now = Date.now();
+        // Throttle: hanya tambah baris sesuai interval yang diset user
+        if (now - lastTableUpdate < tableIntervalSec * 1000) return;
+        lastTableUpdate = now;
 
-function setBubbleOffline() {
-    const dhtElem = document.getElementById('bubble-dht');
-    const humElem = document.getElementById('bubble-hum');
-    if (dhtElem) dhtElem.textContent = '--.-';
-    if (humElem) humElem.textContent = '--.-';
-}
+        // Tambah ke depan (terbaru di atas)
+        tableBuffer.unshift({ ...data });
 
-// ── AKTUATOR & STATE UI ───────────────────────────────────────────────────────
-// Semua field sesuai publishSensor() inkubator_v7.ino
-function updateAktuatorUI(d) {
-    if (!d) return;
+        // FIFO: buang data lama jika melebihi batas
+        if (tableBuffer.length > MAX_TABLE_ROWS) {
+            tableBuffer = tableBuffer.slice(0, MAX_TABLE_ROWS);
+        }
 
-    setAktBadge('akt-lampu12', d.lampu12);
-    setAktBadge('akt-lampu3',  d.lampu3);
-    setAktBadge('akt-kipas',   d.kipas);
-
-    const motorEl = document.getElementById('akt-motor');
-    if (motorEl) {
-        const isAktif = (d.motor === 'AKTIF');
-        motorEl.textContent = d.motor || '--';
-        motorEl.className   = 'akt-badge ' + (isAktif ? 'aktif' : 'off');
+        renderTable();
+        updateTableInfo();
     }
 
-    setModeBadge('akt-mode-lampu', d.modeLampu);
-    setModeBadge('akt-mode-kipas', d.modeKipas);
-
-    const stateEl = document.getElementById('akt-state');
-    if (stateEl) {
-        const stateVal = d.state || '--';
-        stateEl.textContent = stateVal;
-        const c = (CFG.stateColors || {})[stateVal] || '#8a9099';
-        stateEl.style.color      = c;
-        stateEl.style.border     = `1px solid ${c}33`;
-        stateEl.style.background = `${c}10`;
+    function updateTableInfo() {
+        const el = document.getElementById('tableRowCount');
+        if (el) el.textContent = `${tableBuffer.length}/${MAX_TABLE_ROWS}`;
     }
 
-    // Flag indicators
-    setFlag('flag-emergency',  d.emergency);
-    setFlag('flag-sensor-err', d.sensorErr);
-    setFlag('flag-failsafe',   d.sensorFailsafe);
-    setFlagRtc('flag-rtc',     d.rtcOK);
+    // ── CHART ─────────────────────────────────────────────────────────────────
+    function addChartPoint(data) {
+        if (!window.myChart) return;
+        const chart = window.myChart;
+        const suhu = (data.suhu !== null && data.suhu !== undefined) ? parseFloat(data.suhu) : null;
 
-    // Extra flags (v7-11+)
-    setFlag('flag-trend',    d.trendAlarm);
-    setFlag('flag-stuck',    d.relayStuck);
-    setFlag('flag-cooldown', d.cooldown);
-}
+        chart.data.labels.unshift(data.waktu || '');
+        chart.data.datasets[0].data.unshift(suhu);
 
-function setAktBadge(id, val) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = val || '--';
-    el.className   = 'akt-badge ' + (val === 'ON' ? 'on' : 'off');
-}
+        if (chart.data.labels.length > MAX_CHART_PTS) {
+            chart.data.labels.pop();
+            chart.data.datasets[0].data.pop();
+        }
 
-function setModeBadge(id, val) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.textContent = val || '--';
-    el.className   = 'akt-badge mode ' + (val === 'MANUAL' ? 'manual' : '');
-}
+        chart.update('none');
+    }
 
-function setFlag(id, active) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.className = 'flag ' + (active ? 'on' : 'off');
-}
+    // ── STATUS CARDS ──────────────────────────────────────────────────────────
+    function updateStatusCards(data) {
+        const set = (id, val) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = val;
+        };
 
-function setFlagRtc(id, active) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.className = 'flag ' + (active ? 'rtc-on' : 'off');
-}
+        set('valSuhu',  fmtSuhu(data.suhu)  + ' °C');
+        set('valHumi',  fmtHumi(data.humi)  + ' %');
+        set('valLampu', data.lampu12 || '--');
+        set('valKipas', data.kipas   || '--');
+        set('valMotor', data.motor   || '--');
+        set('valState', data.state   || '--');
 
-// ── GRAFIK REALTIME ───────────────────────────────────────────────────────────
-function updateGrafikRealtime() {
-    if (!window.myChart) return;
-    if (!window.dashboardRunning) return;
+        // Warna state
+        const stateEl = document.getElementById('valState');
+        if (stateEl) stateEl.style.color = stateColor(data.state);
+    }
 
-    const espOffline = !espSedangOnline() &&
-                       (waktuTerimaDataBaru === 0 ||
-                        Date.now() - waktuTerimaDataBaru > TIMEOUT_ESP_MS);
+    // ── INTERVAL SELECTOR ────────────────────────────────────────────────────
+    function initIntervalSelector() {
+        const sel = document.getElementById('tableIntervalSelect');
+        if (!sel) return;
 
-    if (espOffline && _grafikSudahPushNull) return;
+        // Isi options
+        const opts = [
+            { label: '15 detik', value: 15 },
+            { label: '30 detik', value: 30 },
+            { label: '1 menit',  value: 60 },
+            { label: '2 menit',  value: 120 },
+            { label: '5 menit',  value: 300 },
+            { label: '10 menit', value: 600 },
+        ];
+        sel.innerHTML = opts.map(o =>
+            `<option value="${o.value}" ${o.value === 15 ? 'selected' : ''}>${o.label}</option>`
+        ).join('');
 
-    const sekarang   = new Date();
-    const labelWaktu = sekarang.toLocaleTimeString('id-ID', {
-        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-    }).replace(/:/g, '.');
+        sel.addEventListener('change', () => {
+            tableIntervalSec = parseInt(sel.value, 10);
+            lastTableUpdate  = 0; // Reset agar baris berikutnya langsung masuk
+            console.log('[TABLE] Interval diubah ke:', tableIntervalSec, 'detik');
+        });
+    }
 
-    window.myChart.data.labels.push(labelWaktu);
+    // ── DOWNLOAD CSV ─────────────────────────────────────────────────────────
+    function initDownloadCSV() {
+        const btn = document.getElementById('btnDownloadCSV');
+        if (!btn) return;
 
-    if (espOffline) {
-        window.myChart.data.datasets[0].data.push(null);
-        _grafikSudahPushNull = true;
-        log.warn('Grafik: push null (ESP offline)');
-    } else {
-        window.myChart.data.datasets[0].data.push(
-            dataSuhuTerakhir.dht !== null ? dataSuhuTerakhir.dht : null
+        btn.addEventListener('click', async () => {
+            const startDate = document.getElementById('dlStartDate')?.value || '';
+            const endDate   = document.getElementById('dlEndDate')?.value   || '';
+            const startHour = document.getElementById('dlStartHour')?.value ?? '';
+            const endHour   = document.getElementById('dlEndHour')?.value   ?? '';
+
+            btn.textContent = 'Mengambil data...';
+            btn.disabled = true;
+
+            try {
+                // Ambil semua data dari API
+                const allData = await API.fetchData() || [];
+
+                // Filter berdasarkan tanggal & jam jika diisi
+                let filtered = allData;
+
+                if (startDate || endDate || startHour !== '' || endHour !== '') {
+                    filtered = allData.filter(row => {
+                        // Asumsi row punya field 'timestamp' (ISO) atau 'waktu' (HH:MM:SS) + 'tanggal'
+                        const ts = row.timestamp
+                            ? new Date(row.timestamp)
+                            : null;
+
+                        if (ts) {
+                            const rowDate = ts.toISOString().split('T')[0]; // YYYY-MM-DD
+                            const rowHour = ts.getHours();
+
+                            if (startDate && rowDate < startDate) return false;
+                            if (endDate   && rowDate > endDate)   return false;
+                            if (startHour !== '' && rowHour < parseInt(startHour)) return false;
+                            if (endHour   !== '' && rowHour > parseInt(endHour))   return false;
+                        }
+
+                        return true;
+                    });
+                }
+
+                if (filtered.length === 0) {
+                    alert('Tidak ada data untuk range yang dipilih.');
+                    return;
+                }
+
+                downloadAsCSV(filtered, buildFilename(startDate, endDate, startHour, endHour));
+
+            } catch (err) {
+                console.error('[CSV] Download gagal:', err);
+                alert('Gagal mengambil data: ' + err.message);
+            } finally {
+                btn.textContent = 'Download CSV';
+                btn.disabled = false;
+            }
+        });
+    }
+
+    function buildFilename(sd, ed, sh, eh) {
+        let name = 'inkubator';
+        if (sd) name += '_' + sd;
+        if (ed && ed !== sd) name += '_sd_' + ed;
+        if (sh !== '') name += '_jam' + sh;
+        if (eh !== '' && eh !== sh) name += '-' + eh;
+        name += '.csv';
+        return name;
+    }
+
+    function downloadAsCSV(data, filename) {
+        const headers = ['Waktu', 'Tanggal', 'Suhu (°C)', 'Humi (%)', 'Lampu 1+2', 'Lampu 3', 'Kipas', 'Motor', 'State', 'Emergency', 'SensorErr'];
+        const keys    = ['waktu', 'tanggal', 'suhu', 'humi', 'lampu12', 'lampu3', 'kipas', 'motor', 'state', 'emergency', 'sensorErr'];
+
+        const rows = data.map(row =>
+            keys.map(k => {
+                let val = row[k];
+                if (val === null || val === undefined) val = '';
+                // Escape koma dan newline untuk CSV
+                val = String(val).replace(/"/g, '""');
+                if (val.includes(',') || val.includes('\n') || val.includes('"')) {
+                    val = `"${val}"`;
+                }
+                return val;
+            }).join(',')
         );
-        _grafikSudahPushNull = false;
+
+        const csv = [headers.join(','), ...rows].join('\n');
+        const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }); // BOM untuk Excel
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement('a');
+        a.href     = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        console.log('[CSV] Downloaded:', filename, '— rows:', data.length);
     }
 
-    if (window.myChart.data.labels.length > CHART_MAX_POINTS) {
-        window.myChart.data.labels.shift();
-        window.myChart.data.datasets[0].data.shift();
+    // ── KONEKSI STATUS ────────────────────────────────────────────────────────
+    function setConnectionStatus(connected) {
+        const dot = document.getElementById('connDot');
+        const lbl = document.getElementById('connLabel');
+        if (dot) dot.style.background = connected ? '#22c55e' : '#ef4444';
+        if (lbl) lbl.textContent = connected ? 'ONLINE' : 'OFFLINE';
     }
 
-    window.myChart.update('none');
-}
+    // ── INISIALISASI LOAD AWAL ────────────────────────────────────────────────
+    async function loadInitialData() {
+        const data = await API.fetchData();
+        if (Array.isArray(data) && data.length > 0) {
+            // Isi buffer tabel dengan data historis (maks 50)
+            const slice = data.slice(0, MAX_TABLE_ROWS);
+            tableBuffer = slice;
+            lastTableUpdate = Date.now(); // Hindari duplikasi langsung
+            renderTable();
+            updateTableInfo();
 
-// ── TABEL ─────────────────────────────────────────────────────────────────────
-function _appendTabel(item) {
-    if (!window.dashboardRunning) return;
+            // Isi chart
+            const chartSlice = data.slice(0, MAX_CHART_PTS);
+            chartSlice.forEach(d => addChartPoint(d));
 
-    const row = _buildTableRow(item);
-    if (!row) return;
+            // Status cards dari data terbaru
+            updateStatusCards(data[0]);
 
-    // Deduplicate
-    if (fifoTabel.length > 0 && fifoTabel[0].formatWaktu === row.formatWaktu) return;
+            console.log('[SCRIPT] Initial data loaded:', data.length, 'rows');
+        } else {
+            renderTable(); // Tampilkan "menunggu data"
+        }
+    }
 
-    fifoTabel.unshift(row);
-    if (fifoTabel.length > MAKS_DATA_TABEL) fifoTabel.pop();
+    // ── MAIN INIT ─────────────────────────────────────────────────────────────
+    waitAPI(async () => {
+        console.log('[SCRIPT] Inisialisasi, baseUrl:', API.getBaseUrl());
 
-    renderTabel();
-}
+        // UI components
+        initIntervalSelector();
+        initDownloadCSV();
 
-function updateTabel(data) {
-    if (!window.dashboardRunning) return;
-    if (!data || data.length === 0) return;
+        // Set tanggal default untuk download (hari ini)
+        const today = new Date().toISOString().split('T')[0];
+        const sdEl = document.getElementById('dlStartDate');
+        const edEl = document.getElementById('dlEndDate');
+        if (sdEl) sdEl.value = today;
+        if (edEl) edEl.value = today;
 
-    const waktuTerbaru = data[0].waktu;
-    if (waktuTerbaru === waktuDataTabelTerakhir) return;
-    waktuDataTabelTerakhir = waktuTerbaru;
+        // Load data awal
+        await loadInitialData();
 
-    const seen = new Set();
-    fifoTabel  = data
-        .filter(item => { if (seen.has(item.waktu)) return false; seen.add(item.waktu); return true; })
-        .map(_buildTableRow)
-        .filter(Boolean)
-        .slice(0, MAKS_DATA_TABEL);
+        // ── SSE EVENT HANDLERS ─────────────────────────────────────────────
 
-    renderTabel();
-}
+        API.on('connected', () => {
+            console.log('[SCRIPT] SSE connected');
+            setConnectionStatus(true);
+            // Hapus pesan "menghubungkan"
+            const tbody = document.getElementById('dataTableBody');
+            if (tbody && tableBuffer.length === 0) {
+                tbody.innerHTML = `
+                    <tr>
+                        <td colspan="8" style="text-align:center;color:#555;padding:40px 0;font-family:'Space Mono',monospace;font-size:12px;">
+                            Terhubung — menunggu data pertama dari Arduino...
+                        </td>
+                    </tr>`;
+            }
+        });
 
-function _buildTableRow(item) {
-    if (!item) return null;
-    const formatWaktu = item.waktu
-        ? new Date(item.waktu).toLocaleTimeString('id-ID', {
-            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-          }).replace(/:/g, '.')
-        : '--';
-    return {
-        formatWaktu,
-        suhu:    Number(item.suhu   || 0).toFixed(2),
-        humi:    Number(item.humi   || 0).toFixed(1),
-        lampu12: item.lampu12  || '--',
-        lampu3:  item.lampu3   || '--',
-        kipas:   item.kipas    || '--',
-        motor:   item.motor    || '--',
-        state:   item.state    || '--',
-    };
-}
+        API.on('disconnected', () => {
+            setConnectionStatus(false);
+        });
 
-function renderTabel() {
-    const container = document.getElementById('data-container');
-    if (!container) return;
+        API.on('data', (payload) => {
+            if (!payload) return;
+            console.log('[SCRIPT] Data diterima:', payload);
 
-    const stateColors = CFG.stateColors || {};
-    const fragment    = document.createDocumentFragment();
+            updateStatusCards(payload);
+            addChartPoint(payload);
+            addTableRow(payload);    // FIFO max 50, throttle by interval
+        });
 
-    fifoTabel.forEach(item => {
-        const c        = stateColors[item.state] || '#8a9099';
-        const l12Color = item.lampu12  === 'ON'    ? '#ffcc00' : '#555';
-        const l3Color  = item.lampu3   === 'ON'    ? '#ffcc00' : '#555';
-        const kipColor = item.kipas    === 'ON'    ? '#00e6e6' : '#555';
-        const motColor = item.motor    === 'AKTIF' ? '#ff6600' : '#555';
+        API.on('status', (payload) => {
+            if (!payload) return;
+            window.dashboardRunning = payload.running;
+            window.espSedangOnline  = payload.espOnline;
+            if (typeof window.updateTampilanUI === 'function') window.updateTampilanUI();
+        });
 
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-            <td style="color:#aaaaaa;font-size:12px;">${item.formatWaktu}</td>
-            <td class="val-dht">${item.suhu} °C</td>
-            <td style="color:#10b981;font-weight:bold;">${item.humi} %</td>
-            <td style="color:${l12Color};font-weight:bold;">${item.lampu12}</td>
-            <td style="color:${l3Color};font-weight:bold;">${item.lampu3}</td>
-            <td style="color:${kipColor};font-weight:bold;">${item.kipas}</td>
-            <td style="color:${motColor};font-weight:bold;">${item.motor}</td>
-            <td><span style="color:${c};background:${c}18;border:1px solid ${c}44;
-                padding:2px 8px;border-radius:3px;font-size:11px;letter-spacing:0.5px;">
-                ${item.state}</span></td>
-        `;
-        fragment.appendChild(tr);
+        // Polling fallback juga emit 'dataArray' — gunakan untuk tabel awal
+        API.on('dataArray', (arr) => {
+            if (!Array.isArray(arr) || arr.length === 0) return;
+            if (tableBuffer.length === 0) {
+                tableBuffer = arr.slice(0, MAX_TABLE_ROWS);
+                renderTable();
+                updateTableInfo();
+            }
+        });
+
+        console.log('[SCRIPT] script.js v4.0 siap');
     });
 
-    container.innerHTML = '';
-    container.appendChild(fragment);
-}
-
-// ── JAM REALTIME ──────────────────────────────────────────────────────────────
-function jalankanJamRealTime() {
-    const s   = new Date();
-    const pad = n => String(n).padStart(2, '0');
-    const el  = document.getElementById('realtime-clock');
-    if (el) el.textContent = `${pad(s.getHours())}:${pad(s.getMinutes())}:${pad(s.getSeconds())}`;
-}
-
-// ── INIT ──────────────────────────────────────────────────────────────────────
-function init() {
-    // 1. API event handlers
-    initAPIHandlers();
-
-    // 2. Jam realtime
-    setInterval(jalankanJamRealTime, 1000);
-    jalankanJamRealTime();
-
-    // 3. Grafik tiap 1 detik
-    setInterval(updateGrafikRealtime, 1000);
-
-    log.info('✅ script.js v7.1 init selesai');
-}
-
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-} else {
-    init();
-}
-
-} // end guard
+})();

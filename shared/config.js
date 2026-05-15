@@ -69,6 +69,9 @@ const INK_CONFIG = {
             cooldown:       'cooldown',       // bool
             rtcOK:          'rtcOK',          // bool
             sd_status:      'sd_status',      // "OK" | "FAIL"
+            sd_total_mb:    'sd_total_mb',    // float string "xx.x"
+            sd_used_mb:     'sd_used_mb',     // float string "xx.x"
+            sd_free_mb:     'sd_free_mb',     // float string "xx.x"
         },
         // Field internal setelah prosesData() normalisasi — ini yang disimpan dan dikirim SSE
         normalized: {
@@ -90,6 +93,9 @@ const INK_CONFIG = {
             relayStuck:     'relayStuck',
             cooldown:       'cooldown',
             sdStatus:       'sdStatus',       // dari sd_status Arduino
+            sdTotalMb:      'sdTotalMb',      // dari sd_total_mb Arduino
+            sdUsedMb:       'sdUsedMb',       // dari sd_used_mb Arduino
+            sdFreeMb:       'sdFreeMb',       // dari sd_free_mb Arduino
         },
     },
 
@@ -128,6 +134,16 @@ const INK_CONFIG = {
         // Chart Y-axis
         chartMin:          34,
         chartSuggestedMax: 42,
+    },
+
+    // ── KELEMBAPAN THRESHOLDS ─────────────────────────────────────────────────
+    // IDENTIK dengan konstanta float di inkubatur.ino v21
+    humi: {
+        kipasOn:        70.0,   // const float HUMI_KIPAS_ON
+        kipasOff:       65.0,   // const float HUMI_KIPAS_OFF
+        notifRendah:    45.0,   // const float HUMI_NOTIF_RENDAH
+        validMin:       10.0,   // const float HUMI_VALID_MIN
+        validMax:       99.0,   // const float HUMI_VALID_MAX
     },
 
     // ── TIMING ───────────────────────────────────────────────────────────────
