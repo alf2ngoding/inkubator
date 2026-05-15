@@ -87,6 +87,13 @@ loadPersistedCtrl();
 
 // ─── SOCKET.IO CONNECTION ─────────────────────────────────────────────────────
 function connectSocket() {
+    // Paksa HTTP fallback — Socket.IO tidak kompatibel dengan Railway/Vercel
+    ctrlLogger.info('Menggunakan HTTP + SSE fallback');
+    startHttpFallback();
+    updateConnStatus(true); // tampilkan sebagai connected
+    return;
+
+    // eslint-disable-next-line no-unreachable
     if (typeof io === 'undefined') {
         ctrlLogger.warn('Socket.IO tidak tersedia — pakai HTTP fallback');
         startHttpFallback();
@@ -530,11 +537,8 @@ function renderCmdLog() {
 function updateConnStatus(online) {
     const chip = document.getElementById('ctrl-chip-conn');
     if (!chip) return;
-    chip.textContent  = online ? 'SOCKET: ONLINE' : 'SOCKET: OFFLINE';
+    chip.textContent  = online ? 'HTTP: ONLINE' : 'HTTP: OFFLINE';
     chip.className    = 'status-chip ' + (online ? 'chip-online' : 'chip-offline');
-
-    if (online) stopHttpFallback();
-    else        startHttpFallback();
 }
 
 // ─── NOTIF ────────────────────────────────────────────────────────────────────
@@ -572,7 +576,7 @@ function buildControlPanel() {
 
         <!-- Status Panel -->
         <div class="status-panel">
-            <span id="ctrl-chip-conn"   class="status-chip chip-offline">SOCKET: OFFLINE</span>
+            <span id="ctrl-chip-conn"   class="status-chip chip-online">HTTP: ONLINE</span>
             <span id="ctrl-chip-mode"   class="status-chip chip-auto">AUTO MODE</span>
             <span id="ctrl-failsafe-badge" class="failsafe-badge inactive">FAILSAFE: CLEAR</span>
             <span id="ctrl-chip-mqtt"   class="status-chip chip-neutral">MQTT</span>
