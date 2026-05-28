@@ -1,30 +1,31 @@
 /**
- * server.js — Inkubator Backend v3.0
- * =====================================
- * Perubahan dari v2.0:
- *   - Gunakan shared/config.js sebagai single source of truth
- *   - MQTT topics dari config (tidak hardcode ulang)
- *   - Normalisasi payload sensor dikonsolidasi (support Arduino v7 + HTTP push)
- *   - Validasi topic MQTT — unknown topic langsung log WARNING
- *   - socket.io sebagai dependency wajib (tidak optional lagi)
- *   - Log lebih detail untuk publish/subscribe/reconnect/sensor/relay
+ * server.js — Inkubator Backend v3.1 (FIXED)
+ * =============================================
+ * Perubahan dari v3.0:
  *
- * Environment Variables:
- *   MQTT_HOST, MQTT_USER, MQTT_PASS  — HiveMQ credentials
- *   PORT                              — default 3000
- *   DATA_FILE, STATE_FILE, CTRL_FILE  — path JSON cache
- *   LOG_LEVEL                         — 0=ERROR 1=WARN 2=INFO 3=DEBUG
+ *   [FIX-1] ESP_TIMEOUT_MS: 20000 → 45000
+ *           Interval sensor ESP 15 detik, timeout 20 detik hanya beri margin 5 detik.
+ *           Satu paket terlambat sudah bikin server anggap ESP offline dan drop semua data.
+ *           Dinaikkan ke 45 detik (= 3× interval sensor) agar aman.
  *
- * MQTT Flow:
- *   ESP32 → inkubator/sensor    → server prosesData() → SSE/Socket broadcast
- *   Web   → POST /api/ctrl      → server publishMqttCmd() → inkubator/cmd/*
- *   ESP32 → inkubator/state     → broadcast arduinoState
- *   ESP32 → inkubator/notif     → broadcast notif
+ *   [FIX-2] Throttle slot: 15 detik → 10 detik
+ *           Sebelumnya saat reconnect burst, dua pesan di slot 15 detik yang sama
+ *           → pesan kedua dibuang. Slot 10 detik lebih longgar.
+ *
+ *   [FIX-3] statusRunning default TRUE saat startup
+ *           Sebelumnya murni ikut state_cache.json. Railway ephemeral filesystem
+ *           bisa reset state_cache ke running:false → semua data dibuang.
+ *           Sekarang hanya ikut state_cache jika user BENAR-BENAR stop manual (stopOlehUser=true).
+ *
+ *   [FIX-4] /api/debug diperkaya: lastTopic, lastReceived, totalMqttReceived,
+ *           espTimeoutMs, slotMs — untuk diagnosis langsung dari browser.
+ *
+ *   [FIX-5] Log MQTT message pertama kali masuk di level INFO (selalu terlihat di Railway logs).
  */
 
 'use strict';
 
-require('dotenv').config(); 
+require('dotenv').config();
 
 const mqtt    = require('mqtt');
 const express = require('express');
@@ -34,8 +35,8 @@ const path    = require('path');
 const http    = require('http');
 
 // ── SHARED CONFIG ─────────────────────────────────────────────────────────────
-const CFG = require('./shared/config.js');
-const MQTT = CFG.mqtt;
+const CFG    = require('./shared/config.js');
+const MQTT   = CFG.mqtt;
 const TIMING = CFG.timing;
 const SUHU   = CFG.suhu;
 
@@ -100,9 +101,17 @@ function saveJson(filePath, data) {
 let sensorDataList = loadJson(DATA_FILE, []);
 logger.info(`📂 Loaded ${sensorDataList.length} data entries dari cache`);
 
+// [FIX-3] statusRunning SELALU mulai true kecuali user benar-benar pernah stop manual
 const savedState  = loadJson(STATE_FILE, { running: true, stopOlehUser: false });
-let statusRunning = savedState.running;
-let stopOlehUser  = savedState.stopOlehUser;
+let stopOlehUser  = savedState.stopOlehUser || false;
+let statusRunning = stopOlehUser ? (savedState.running ?? true) : true;
+
+if (!stopOlehUser && !statusRunning) {
+    statusRunning = true;
+    logger.info('[FIX-3] statusRunning dipaksa TRUE (non-user stop dari cache diabaikan)');
+}
+
+logger.info(`📋 statusRunning=${statusRunning} stopOlehUser=${stopOlehUser}`);
 
 function persistState() { saveJson(STATE_FILE, { running: statusRunning, stopOlehUser }); }
 
@@ -209,9 +218,16 @@ app.get('/api/events', (req, res) => {
 let waktuDataTerakhir = null;
 let _espWasOnline     = false;
 
+// [FIX-1] Dinaikkan dari 20000 → 45000 ms
+// Alasan: ESP kirim tiap 15 detik. Timeout 20 detik hanya beri jeda 5 detik.
+// Jika satu paket terlambat (jitter WiFi / MQTT reconnect), langsung dianggap offline
+// → statusRunning = false → data berikutnya dibuang di prosesData().
+// 45 detik = 3× interval sensor = margin aman.
+const ESP_TIMEOUT_MS = 45000;
+
 function espOnline() {
     return waktuDataTerakhir !== null &&
-           (Date.now() - waktuDataTerakhir) < (TIMING.espTimeoutMs || 20000);
+           (Date.now() - waktuDataTerakhir) < ESP_TIMEOUT_MS;
 }
 
 setInterval(() => {
@@ -220,7 +236,7 @@ setInterval(() => {
     _espWasOnline = online;
 
     if (!online) {
-        logger.warn('⚠️  ESP terputus');
+        logger.warn(`⚠️  ESP terputus (tidak ada data ${ESP_TIMEOUT_MS / 1000} detik)`);
         if (statusRunning && !stopOlehUser) { statusRunning = false; persistState(); }
     } else {
         logger.info('✅ ESP kembali online');
@@ -262,18 +278,26 @@ function checkFailsafe(suhu) {
 function parseNum(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
 let slotTerakhir = null;
 
+// [FIX-5] Diagnostik: catat setiap message MQTT yang masuk
+let lastMqttTopic     = null;
+let lastMqttReceived  = null;
+let totalMqttReceived = 0;
+
 function prosesData(raw) {
     waktuDataTerakhir = Date.now();
 
     if (!statusRunning && !stopOlehUser) { statusRunning = true; persistState(); }
 
-    // Throttle: 15 detik slot
+    // [FIX-2] Throttle slot 10 detik — sebelumnya 15 detik (terlalu ketat)
+    // Jika ESP burst reconnect, dua pesan di slot 15 detik yang sama → pesan kedua dibuang.
+    // Dengan 10 detik, lebih banyak data yang lolos.
     const now  = new Date();
-    const slot = Math.floor(now.getUTCSeconds() / 15) * 15;
+    const slot = Math.floor(now.getUTCSeconds() / 10) * 10;
     now.setUTCSeconds(slot, 0);
     const kunci = now.toISOString();
     if (slotTerakhir === kunci) { logger.debug('Throttle: slot sama, skip'); return null; }
     slotTerakhir = kunci;
+
     if (!statusRunning) { logger.debug('⏸️  STOP — data dibuang'); return null; }
 
     // ── NORMALISASI FIELD ─────────────────────────────────────────────────────
@@ -281,35 +305,25 @@ function prosesData(raw) {
     //   temperature (string "37.50"), humidity (string "60.0"),
     //   L12 "ACTIVE"/"IDLE", L3 "YES", fan "ACTIVE"/"IDLE",
     //   motor "ACTIVE"/"IDLE", modeLampu "AUTO"/"MANUAL", modeFan "AUTO"/"MANUAL"
-
-    // suhu/humi: Arduino kirim sebagai STRING via serialized(String(...))
-    // Number("37.50") = 37.5 — parseNum handles ini dengan benar
     const suhuVal  = parseNum(raw.suhu  ?? raw.temperature);
     const humiVal  = parseNum(raw.humi  ?? raw.humidity);
 
-    // lampu12: Arduino kirim L12 "ACTIVE"/"IDLE" -> normalisasi ke "ON"/"OFF"
     const lampu12 = raw.lampu12
         || (raw.L12 === 'ACTIVE' ? 'ON' : raw.L12 === 'IDLE' ? 'OFF' : raw.L12)
         || 'OFF';
 
-    // lampu3: Arduino kirim L3 "YES" -> "ON" (hardwired ALWAYS ON)
     const lampu3 = raw.lampu3
         || (raw.L3 === 'YES' ? 'ON' : raw.L3)
         || 'ON';
 
-    // kipas: Arduino kirim fan "ACTIVE"/"IDLE" -> normalisasi ke "ON"/"OFF"
     const kipasVal = raw.kipas
         || (raw.fan === 'ACTIVE' ? 'ON' : raw.fan === 'IDLE' ? 'OFF' : raw.fan)
         || 'OFF';
 
-    // motor: Arduino kirim motor "ACTIVE"/"IDLE" -> normalisasi ke "AKTIF"/"IDLE"
-    // BUG FIX: sebelumnya raw.motor langsung dipakai tanpa convert,
-    // padahal Arduino kirim "ACTIVE" bukan "AKTIF"
     const motorVal = raw.motor === 'ACTIVE' ? 'AKTIF'
                    : raw.motor === 'IDLE'   ? 'IDLE'
                    : raw.motor              || 'IDLE';
 
-    // modeLampu/modeKipas: Arduino kirim modeLampu & modeFan (bukan modeKipas!)
     const modeLamp = raw.modeLampu || 'AUTO';
     const modeKip  = raw.modeKipas || raw.modeFan || 'AUTO';
 
@@ -362,7 +376,6 @@ const MQTT_PASS  = process.env.MQTT_PASS;
 
 let mqttClientGlobal = null;
 
-// Validasi topic MQTT — topic tidak dikenal langsung WARNING
 const KNOWN_SUBSCRIBE_TOPICS = [
     MQTT.topicSensor,
     MQTT.topicState,
@@ -396,56 +409,69 @@ function publishMqttCmd(device, payload) {
 }
 
 if (MQTT_HOST && MQTT_USER && MQTT_PASS) {
+    logger.info(`[MQTT] Connecting ke ${MQTT_HOST}:8883 ...`);
+
     const client = mqtt.connect(`mqtts://${MQTT_HOST}:8883`, {
         username:            MQTT_USER,
         password:            MQTT_PASS,
         rejectUnauthorized:  true,
         reconnectPeriod:     5000,
         keepalive:           30,
-        connectTimeout:      10000,
+        connectTimeout:      15000,
     });
 
     client.on('connect', () => {
         mqttClientGlobal = client;
-        logger.info(`[MQTT CONNECT OK] Broker: ${MQTT_HOST}`);
+        logger.info(`✅ [MQTT CONNECT OK] Broker: ${MQTT_HOST}`);
 
         client.subscribe(KNOWN_SUBSCRIBE_TOPICS, { qos: 0 }, (err, granted) => {
             if (err) {
                 logger.error('[MQTT SUBSCRIBE ERROR]', err.message);
             } else {
-                granted.forEach(g => logger.info(`[MQTT SUBSCRIBE OK] ${g.topic} qos=${g.qos}`));
+                granted.forEach(g => logger.info(`✅ [MQTT SUBSCRIBE OK] ${g.topic} qos=${g.qos}`));
             }
         });
     });
 
     client.on('message', (topic, message) => {
-        // Validasi topic
         if (!KNOWN_SUBSCRIBE_TOPICS.includes(topic)) {
             logger.warn(`[MQTT UNKNOWN TOPIC] ${topic} — pesan diabaikan`);
             return;
         }
 
+        // [FIX-5] Diagnostik: catat tiap message MQTT masuk
+        lastMqttTopic     = topic;
+        lastMqttReceived  = new Date().toISOString();
+        totalMqttReceived++;
+
+        const rawStr = message.toString();
+        logger.debug(`[MQTT MSG] ${topic}: ${rawStr.slice(0, 120)}`);
+
+        // [FIX-5] Log message pertama kali di level INFO agar selalu terlihat
+        if (totalMqttReceived === 1) {
+            logger.info(`[MQTT FIRST MESSAGE] topic=${topic} payload=${rawStr.slice(0, 200)}`);
+        }
+
         try {
-            const parsed = JSON.parse(message.toString());
-            logger.debug(`[MQTT MESSAGE] ${topic}:`, JSON.stringify(parsed).slice(0, 120));
+            const parsed = JSON.parse(rawStr);
 
             if (topic === MQTT.topicSensor) {
                 prosesData(parsed);
 
             } else if (topic === MQTT.topicState) {
-                logger.info(`[MQTT STATE] Arduino state: ${JSON.stringify(parsed).slice(0, 80)}`);
+                logger.info(`[MQTT STATE] Arduino state: ${rawStr.slice(0, 80)}`);
                 broadcast('arduinoState', { arduinoState: parsed });
 
             } else if (topic === MQTT.topicNotif) {
-                logger.warn(`[MQTT NOTIF] ${message.toString()}`);
+                logger.warn(`[MQTT NOTIF] ${rawStr}`);
                 broadcast('notif', parsed);
 
             } else if (topic === MQTT.topicLog) {
-                logger.debug(`[MQTT LOG] ${message.toString()}`);
+                logger.debug(`[MQTT LOG] ${rawStr.slice(0, 80)}`);
             }
 
         } catch (err) {
-            logger.error(`[MQTT PARSE ERROR] ${topic}: ${err.message}`);
+            logger.error(`[MQTT PARSE ERROR] ${topic}: ${err.message} | raw: ${rawStr.slice(0, 100)}`);
         }
     });
 
@@ -461,23 +487,19 @@ if (MQTT_HOST && MQTT_USER && MQTT_PASS) {
 
 // ── CONTROL COMMAND PROCESSOR ─────────────────────────────────────────────────
 function processControlCommand(clientId, device, action, source) {
-    // Anti-spam
     if (isSpam(clientId, device)) {
         return logCmd(device, action, source, 'REJECTED', 'anti-spam rate limit');
     }
 
-    // Failsafe guard
     if (ctrlState.failsafe && ctrlState.mode === CFG.modes.AUTO && action !== CFG.modes.AUTO) {
         return logCmd(device, action, source, 'REJECTED', 'failsafe aktif — hanya AUTO diizinkan');
     }
 
-    // Emergency lock guard (dari data sensor terakhir)
     const lastData = sensorDataList[0];
     if (lastData?.emergency && device === 'lampu' && action === 'ON') {
         return logCmd(device, action, source, 'REJECTED', 'emergency lock aktif — lampu tidak bisa ON');
     }
 
-    // Proses command
     let mqttPayload = null;
 
     switch (device) {
@@ -501,7 +523,6 @@ function processControlCommand(clientId, device, action, source) {
         return logCmd(device, action, source, 'REJECTED', 'action tidak valid');
     }
 
-    // Update mode
     if (device !== 'motor') {
         ctrlState.mode = (action === 'AUTO' &&
             ctrlState.lampu === 'AUTO' &&
@@ -512,9 +533,7 @@ function processControlCommand(clientId, device, action, source) {
     ctrlState.lastUpdatedBy = source;
     persistCtrl();
 
-    // MQTT publish
     const mqttOk = publishMqttCmd(device, mqttPayload);
-
     broadcast('ctrl', { ctrlState: { ...ctrlState } });
 
     return logCmd(device, action, source,
@@ -634,25 +653,34 @@ app.post('/api/mode', (req, res) => {
 
 app.get('/api/cmd-history', (_req, res) => res.json(cmdHistory));
 
-// Debug endpoint — tampilkan state koneksi MQTT & data terakhir
+// [FIX-4] /api/debug diperkaya untuk diagnosis langsung dari browser
 app.get('/api/debug', (_req, res) => res.json({
     mqtt: {
-        connected:   mqttClientGlobal?.connected ?? false,
-        host:        process.env.MQTT_HOST || '(tidak di-set)',
-        userSet:     !!process.env.MQTT_USER,
-        passSet:     !!process.env.MQTT_PASS,
-        topics:      KNOWN_SUBSCRIBE_TOPICS,
+        connected:        mqttClientGlobal?.connected ?? false,
+        host:             process.env.MQTT_HOST || '(tidak di-set)',
+        userSet:          !!process.env.MQTT_USER,
+        passSet:          !!process.env.MQTT_PASS,
+        topics:           KNOWN_SUBSCRIBE_TOPICS,
+        lastTopic:        lastMqttTopic,
+        lastReceived:     lastMqttReceived,
+        totalReceived:    totalMqttReceived,
     },
     data: {
-        count:       sensorDataList.length,
-        lastEntry:   sensorDataList[0] || null,
-        lastDataAt:  waktuDataTerakhir,
-        espOnline:   espOnline(),
+        count:            sensorDataList.length,
+        lastEntry:        sensorDataList[0] || null,
+        lastDataAt:       waktuDataTerakhir,
+        espOnline:        espOnline(),
+        espTimeoutMs:     ESP_TIMEOUT_MS,
+    },
+    throttle: {
+        slotTerakhir,
+        slotMs:           10000,
     },
     server: {
-        uptime:      process.uptime(),
-        sseClients:  sseClients.size,
+        uptime:           process.uptime(),
+        sseClients:       sseClients.size,
         statusRunning,
+        stopOlehUser,
     },
 }));
 
@@ -682,7 +710,7 @@ app.post('/api/push', (req, res) => {
     }
 });
 
-// Expose config ke frontend sebagai /shared/config.js
+// Expose shared/config.js ke frontend
 app.get('/shared/config.js', (_req, res) => {
     res.setHeader('Content-Type', 'application/javascript');
     res.sendFile(path.join(__dirname, 'shared', 'config.js'));
@@ -704,11 +732,12 @@ process.on('unhandledRejection', err => logger.error('unhandledRejection:', err)
 const PORT = process.env.PORT || 3000;
 
 srv.listen(PORT, () => {
-    logger.info(`🚀 Server berjalan di port ${PORT}`);
-    logger.info(`📡 SSE endpoint:      GET  /api/events`);
-    logger.info(`🎮 Control endpoint:  POST /api/ctrl`);
-    logger.info(`📊 Data cache:        ${sensorDataList.length} entries`);
-    logger.info(`⚙️  Config endpoint:  GET  /shared/config.js`);
+    logger.info(`🚀 Server v3.1 (FIXED) berjalan di port ${PORT}`);
+    logger.info(`📡 SSE endpoint:       GET  /api/events`);
+    logger.info(`🎮 Control endpoint:   POST /api/ctrl`);
+    logger.info(`🔧 Debug endpoint:     GET  /api/debug`);
+    logger.info(`📊 Data cache:         ${sensorDataList.length} entries`);
+    logger.info(`⚙️  Config endpoint:   GET  /shared/config.js`);
     if (io) logger.info(`⚡ Socket.IO aktif`);
     logger.info(`📋 MQTT Topics Subscribe:`);
     KNOWN_SUBSCRIBE_TOPICS.forEach(t => logger.info(`   → ${t}`));
@@ -716,4 +745,5 @@ srv.listen(PORT, () => {
     logger.info(`   ← ${MQTT.topicCmdLampu}`);
     logger.info(`   ← ${MQTT.topicCmdKipas}`);
     logger.info(`   ← ${MQTT.topicCmdMotor}`);
+    if (!MQTT_HOST) logger.error('❌ MQTT_HOST tidak di-set di .env — MQTT tidak akan connect!');
 });
