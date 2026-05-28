@@ -14,6 +14,22 @@
 (function () {
     'use strict';
 
+    // ── REALTIME CLOCK ────────────────────────────────────────────────────────
+    function startClock() {
+        function tick() {
+            const el = document.getElementById('realtime-clock');
+            if (!el) return;
+            const now = new Date();
+            const hh  = String(now.getHours()).padStart(2, '0');
+            const mm  = String(now.getMinutes()).padStart(2, '0');
+            const ss  = String(now.getSeconds()).padStart(2, '0');
+            el.textContent = `${hh}:${mm}:${ss}`;
+        }
+        tick();
+        setInterval(tick, 1000);
+    }
+    startClock();
+
     // ── KONSTANTA ─────────────────────────────────────────────────────────────
     const MAX_TABLE_ROWS  = 50;
     const MAX_CHART_PTS   = 300;
@@ -133,21 +149,60 @@
 
     // ── STATUS CARDS ──────────────────────────────────────────────────────────
     function updateStatusCards(data) {
-        const set = (id, val) => {
+        // ── Bubble: suhu & humidity ──────────────────────────────────────────
+        const bubbleDht = document.getElementById('bubble-dht');
+        const bubbleHum = document.getElementById('bubble-hum');
+        if (bubbleDht) bubbleDht.textContent = fmtSuhu(data.suhu);
+        if (bubbleHum) bubbleHum.textContent = fmtHumi(data.humi);
+
+        // ── Aktuator badges ──────────────────────────────────────────────────
+        function setAkt(id, val, activeVal) {
             const el = document.getElementById(id);
-            if (el) el.textContent = val;
-        };
+            if (!el) return;
+            el.textContent = val || '--';
+            el.className   = 'akt-badge';
+            if (val === activeVal)      el.classList.add('on');
+            else if (val === 'AKTIF')   el.classList.add('aktif');
+            else if (val === 'AUTO')    el.classList.add('mode');
+            else if (val === 'MANUAL')  el.classList.add('manual');
+            else                        el.classList.add('off');
+        }
 
-        set('valSuhu',  fmtSuhu(data.suhu)  + ' °C');
-        set('valHumi',  fmtHumi(data.humi)  + ' %');
-        set('valLampu', data.lampu12 || '--');
-        set('valKipas', data.kipas   || '--');
-        set('valMotor', data.motor   || '--');
-        set('valState', data.state   || '--');
+        setAkt('akt-lampu12',    data.lampu12,    'ON');
+        setAkt('akt-lampu3',     data.lampu3,     'ON');
+        setAkt('akt-kipas',      data.kipas,      'ON');
+        setAkt('akt-motor',      data.motor,      'AKTIF');
+        setAkt('akt-mode-lampu', data.modeLampu,  'AUTO');
+        setAkt('akt-mode-kipas', data.modeKipas,  'AUTO');
 
-        // Warna state
-        const stateEl = document.getElementById('valState');
-        if (stateEl) stateEl.style.color = stateColor(data.state);
+        // ── System state badge ───────────────────────────────────────────────
+        const stateEl = document.getElementById('akt-state');
+        if (stateEl) {
+            stateEl.textContent = data.state || '--';
+            stateEl.style.color = stateColor(data.state);
+            stateEl.style.borderColor = stateColor(data.state) + '44';
+        }
+
+        // ── Flags ────────────────────────────────────────────────────────────
+        function setFlag(id, active, isRtc) {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.className = 'flag';
+            if (isRtc) el.classList.add(active ? 'rtc-on' : 'off');
+            else       el.classList.add(active ? 'on'     : 'off');
+        }
+
+        setFlag('flag-emergency',  data.emergency,      false);
+        setFlag('flag-sensor-err', data.sensorErr,      false);
+        setFlag('flag-failsafe',   data.sensorFailsafe, false);
+        setFlag('flag-rtc',        data.rtcOK,          true);
+
+        // ── Navbar pulse: hijau kalau data fresh ────────────────────────────
+        const pulse = document.getElementById('pulse-icon');
+        if (pulse && window.espSedangOnline) {
+            pulse.style.backgroundColor = '#22c55e';
+            pulse.style.boxShadow       = '0 0 10px #22c55e';
+        }
     }
 
     // ── INTERVAL SELECTOR ────────────────────────────────────────────────────
@@ -276,6 +331,15 @@
 
     // ── KONEKSI STATUS ────────────────────────────────────────────────────────
     function setConnectionStatus(connected) {
+        // connDot & connLabel tidak ada di index.html — pakai pulse-icon navbar
+        const pulse = document.getElementById('pulse-icon');
+        if (pulse) {
+            pulse.style.backgroundColor = connected ? '#22c55e' : '#ef4444';
+            pulse.style.boxShadow       = connected
+                ? '0 0 10px #22c55e'
+                : '0 0 10px #ef4444';
+        }
+        // Update connDot di logging section jika ada
         const dot = document.getElementById('connDot');
         const lbl = document.getElementById('connLabel');
         if (dot) dot.style.background = connected ? '#22c55e' : '#ef4444';
