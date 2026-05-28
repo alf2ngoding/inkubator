@@ -489,9 +489,15 @@
             const pulse = document.getElementById('pulse-icon');
             if (!btn || !label || !icon || !pulse) return;
 
-            const aktif = window.dashboardRunning && window.espSedangOnline;
-            pulse.style.backgroundColor = aktif ? '#22c55e' : '#ef4444';
-            pulse.style.boxShadow       = aktif ? '0 0 10px #22c55e' : '0 0 10px #ef4444';
+            // Hijau = running+ESP online, Kuning = running tapi ESP offline, Merah = stopped
+            let pulseColor = '#ef4444';
+            if (window.dashboardRunning && window.espSedangOnline) {
+                pulseColor = '#22c55e';
+            } else if (window.dashboardRunning && !window.espSedangOnline) {
+                pulseColor = '#eab308';
+            }
+            pulse.style.backgroundColor = pulseColor;
+            pulse.style.boxShadow       = '0 0 10px ' + pulseColor;
 
             if (window.dashboardRunning) {
                 btn.classList.remove('stopped');
