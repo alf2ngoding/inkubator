@@ -798,4 +798,4 @@ if (document.readyState === 'loading') {
     init();
 }
 
-} // end initRemoteControl()
+}
