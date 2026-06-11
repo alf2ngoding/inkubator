@@ -513,7 +513,7 @@ function renderCmdLog() {
     cmdLog.slice(0, 20).forEach(e => {
         const div = document.createElement('div');
         div.className = 'log-entry';
-        const resultClass = e.result === 'OK' || e.result === 'OK_NO_MQTT' ? 'ok'
+        const resultClass = e.result === 'OK' || e.result === 'OK' ? 'ok'
                           : e.result === 'REJECTED' || e.result === 'ERROR' ? 'rejected'
                           : e.result === 'FAILSAFE_OVERRIDE' ? 'override' : '';
         div.innerHTML = `
@@ -575,7 +575,7 @@ function buildControlPanel() {
             <span id="ctrl-chip-conn"   class="status-chip chip-online">HTTP: ONLINE</span>
             <span id="ctrl-chip-mode"   class="status-chip chip-auto">AUTO MODE</span>
             <span id="ctrl-failsafe-badge" class="failsafe-badge inactive">FAILSAFE: CLEAR</span>
-            <span id="ctrl-chip-mqtt"   class="status-chip chip-neutral">MQTT</span>
+            <span id="ctrl-chip-fb" class="status-chip chip-neutral">FIREBASE</span>
             <span id="ctrl-last-update" class="status-chip chip-neutral" style="margin-left:auto;">--</span>
         </div>
 
@@ -683,8 +683,8 @@ function buildControlPanel() {
                 </div>
                 <div style="display:flex;flex-direction:column;gap:6px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;">
-                        <span style="font-size:10px;color:#555;letter-spacing:1px;">MQTT</span>
-                        <span id="ctrl-sys-mqtt" style="font-size:10px;color:#444;letter-spacing:1px;">--</span>
+                        <span style="font-size:10px;color:#555;letter-spacing:1px;">FIREBASE</span>
+                        <span id="ctrl-sys-fb" style="font-size:10px;color:#444;letter-spacing:1px;">--</span>
                     </div>
                     <div style="display:flex;justify-content:space-between;align-items:center;">
                         <span style="font-size:10px;color:#555;letter-spacing:1px;">SSE CLIENTS</span>
@@ -729,13 +729,13 @@ async function pollSystemStatus() {
         const data = await res.json();
 
         // MQTT status chip
-        const mqttChip = document.getElementById('ctrl-chip-mqtt');
+        const mqttChip = document.getElementById('ctrl-chip-fb');
         if (mqttChip) {
-            mqttChip.textContent = data.mqttOk ? 'MQTT: OK' : 'MQTT: OFFLINE';
-            mqttChip.className   = 'status-chip ' + (data.mqttOk ? 'chip-mqtt-ok' : 'chip-offline');
+            mqttChip.textContent = data.fbConnected ? 'FB: ONLINE' : 'FB: OFFLINE';
+            mqttChip.className   = 'status-chip ' + (data.fbConnected ? 'chip-mqtt-ok' : 'chip-offline');
         }
-        const sysMqtt = document.getElementById('ctrl-sys-mqtt');
-        if (sysMqtt) sysMqtt.textContent = data.mqttOk ? 'ONLINE' : 'OFFLINE';
+        const sysMqtt = document.getElementById('ctrl-sys-fb');
+        if (sysMqtt) sysMqtt.textContent = data.fbConnected ? 'ONLINE' : 'OFFLINE';
 
         const sysSse = document.getElementById('ctrl-sys-sse');
         if (sysSse) sysSse.textContent = data.sseClients ?? '--';

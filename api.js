@@ -279,12 +279,12 @@
         }
     }
 
-    const VALID_TOPICS = [
-        'inkubator/sensor', 'inkubator/state', 'inkubator/notif',
-        'inkubator/log', 'inkubator/cmd/lampu', 'inkubator/cmd/kipas', 'inkubator/cmd/motor',
+    // [v4] MQTT topics diganti Firebase REST paths
+    const VALID_FIREBASE_PATHS = [
+        '/inkubator/sensor.json', '/inkubator/cmd.json',
     ];
 
-    function isValidTopic(topic) { return VALID_TOPICS.includes(topic); }
+    function isValidTopic(path) { return VALID_FIREBASE_PATHS.includes(path); }
 
     // ── PUBLIC API ────────────────────────────────────────────────────────────
     window.API = {
@@ -303,5 +303,5 @@
         connectSSE();
     }
 
-    console.log('[API] api.js v3.1 loaded — baseUrl:', getBaseUrl());
+    console.log('[API] api.js v4.0 loaded (FIREBASE) — baseUrl:', getBaseUrl());
 })();

@@ -2,43 +2,37 @@
  * shared/config.js — SINGLE SOURCE OF TRUTH
  * =============================================
  * Semua konstanta penting inkubator ada di sini.
- * Dipakai oleh: server.js (require), frontend via <script> (window.INK_CONFIG)
+ * Dipakai oleh: frontend via <script> (window.INK_CONFIG)
  *
  * ⚠️  JANGAN ubah nilai tanpa juga mengupdate Arduino .ino
  *
- * Sinkronisasi dengan: inkubatur.ino v23
+ * Sinkronisasi dengan: inkubator_v25_firebase.ino
  *
- * CATATAN PENTING — FILE INI HARUS ADA DI FOLDER shared/:
- *   Struktur repo yang BENAR:
- *     /
- *     ├── server.js
- *     ├── shared/
- *     │   └── config.js   ← FILE INI
- *     ├── index.html
- *     └── ...
+ * CATATAN: File ini harus ada di folder shared/:
+ *   /
+ *   ├── server.js
+ *   ├── shared/
+ *   │   └── config.js   ← FILE INI
+ *   ├── index.html
+ *   └── ...
  *
- *   server.js melakukan: require('./shared/config.js')
- *   Jika file ini ada di root (bukan di shared/), server CRASH saat startup!
+ * PERUBAHAN v25 (FIREBASE):
+ *   - Hapus blok mqtt (topics tidak dipakai lagi)
+ *   - Tambah blok firebase (path dan polling interval)
  */
 
 const INK_CONFIG = {
 
-    // ── MQTT TOPICS ──────────────────────────────────────────────────────────
-    // Harus identik dengan #define TOPIC_* di inkubatur.ino
-    mqtt: {
-        // Arduino PUBLISH ke sini → server SUBSCRIBE
-        topicSensor:   'inkubator/sensor',    // payload: lihat sensorFields.arduino
-        topicState:    'inkubator/state',     // payload: { state, emergency, sensorErr, ... }
-        topicNotif:    'inkubator/notif',     // payload: { alert, pesan }
-        topicLog:      'inkubator/log',       // payload: extended sensor log
-
-        // Server PUBLISH ke sini → Arduino SUBSCRIBE
-        topicCmdLampu: 'inkubator/cmd/lampu', // payload: { state: "ON"|"OFF"|"AUTO" }
-        topicCmdKipas: 'inkubator/cmd/kipas', // payload: { state: "ON"|"OFF"|"AUTO" }
-        topicCmdMotor: 'inkubator/cmd/motor', // payload: { trigger: true }
+    // ── FIREBASE ─────────────────────────────────────────────────────────────
+    // Sesuai inkubator_v25_firebase.ino: FB_PATH_SENSOR dan FB_PATH_CMD
+    firebase: {
+        pathSensor:      '/inkubator/sensor.json',  // ESP32 PATCH ke sini
+        pathCmd:         '/inkubator/cmd.json',     // Server PUT ke sini, ESP32 GET dari sini
+        pollIntervalMs:  5000,                      // Server poll Firebase tiap 5 detik
     },
 
     // ── SENSOR FIELDS — PAYLOAD ARDUINO ASLI ─────────────────────────────────
+    // Sesuai kirimKeFirebase() di inkubator_v25_firebase.ino
     sensorFields: {
         arduino: {
             waktu:          'waktu',
@@ -130,13 +124,10 @@ const INK_CONFIG = {
     },
 
     // ── TIMING ───────────────────────────────────────────────────────────────
-    // [FIX] espTimeoutMs dinaikkan 20000 → 45000
-    // Alasan: interval sensor 15 detik, timeout 20 detik terlalu sempit (margin 5 detik).
-    // Satu paket terlambat = ESP dianggap offline = statusRunning false = data dibuang.
     timing: {
-        sensorIntervalMs:  15000,
-        espTimeoutMs:      45000,   // ← FIX: was 20000, naik ke 45000
-        manualTimeoutMs:   1800000,
+        sensorIntervalMs:  15000,   // ESP32 kirim tiap 15 detik
+        espTimeoutMs:      45000,   // 3× interval — ESP dianggap offline setelah 45 detik
+        manualTimeoutMs:   1800000, // Manual timeout 30 menit
         motorDurationMs:   13000,
         motorJedaMs:       1000,
         motorScheduleHrs:  3,

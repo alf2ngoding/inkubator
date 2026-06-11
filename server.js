@@ -1,44 +1,31 @@
 /**
- * server.js — Inkubator Backend v3.1 (FIXED)
- * =============================================
- * Perubahan dari v3.0:
+ * server.js — Inkubator Backend v4.0 (FIREBASE)
+ * ================================================
+ * PERUBAHAN DARI v3.1:
  *
- *   [FIX-1] ESP_TIMEOUT_MS: 20000 → 45000
- *           Interval sensor ESP 15 detik, timeout 20 detik hanya beri margin 5 detik.
- *           Satu paket terlambat sudah bikin server anggap ESP offline dan drop semua data.
- *           Dinaikkan ke 45 detik (= 3× interval sensor) agar aman.
+ *   [v4-01] HAPUS MQTT — semua require('mqtt'), client, publishMqttCmd dihapus
+ *   [v4-02] FIREBASE POLLING — server poll GET /inkubator/sensor.json tiap 5 detik
+ *           ESP32 tulis data ke Firebase, server baca lalu proses sama seperti MQTT dulu
+ *   [v4-03] FIREBASE CMD — publishMqttCmd diganti firebaseWriteCmd (PATCH ke /inkubator/cmd.json)
+ *   [v4-04] /api/status — field mqttOk diganti fbConnected
+ *   [v4-05] /api/debug   — hapus mqtt block, ganti firebase block
+ *   [v4-06] package.json — hapus dependency mqtt (lihat package.json)
  *
- *   [FIX-2] Throttle slot: 15 detik → 10 detik
- *           Sebelumnya saat reconnect burst, dua pesan di slot 15 detik yang sama
- *           → pesan kedua dibuang. Slot 10 detik lebih longgar.
- *
- *   [FIX-3] statusRunning default TRUE saat startup
- *           Sebelumnya murni ikut state_cache.json. Railway ephemeral filesystem
- *           bisa reset state_cache ke running:false → semua data dibuang.
- *           Sekarang hanya ikut state_cache jika user BENAR-BENAR stop manual (stopOlehUser=true).
- *
- *   [FIX-4] /api/debug diperkaya: lastTopic, lastReceived, totalMqttReceived,
- *           espTimeoutMs, slotMs — untuk diagnosis langsung dari browser.
- *
- *   [FIX-5] Log MQTT message pertama kali masuk di level INFO (selalu terlihat di Railway logs).
+ * Firebase path (sesuai inkubator_v25_firebase.ino):
+ *   GET  https://{FB_HOST}/inkubator/sensor.json?auth={FB_API_KEY}  → baca sensor
+ *   PUT  https://{FB_HOST}/inkubator/cmd.json?auth={FB_API_KEY}     → tulis cmd
  */
 
 'use strict';
 
 require('dotenv').config();
 
-const mqtt    = require('mqtt');
 const express = require('express');
 const cors    = require('cors');
 const fs      = require('fs');
 const path    = require('path');
 const http    = require('http');
-
-// ── SHARED CONFIG ─────────────────────────────────────────────────────────────
-const CFG    = require('./shared/config.js');
-const MQTT   = CFG.mqtt;
-const TIMING = CFG.timing;
-const SUHU   = CFG.suhu;
+const https   = require('https');
 
 // ── LOGGER ────────────────────────────────────────────────────────────────────
 const LOG_LEVEL = { ERROR: 0, WARN: 1, INFO: 2, DEBUG: 3 };
@@ -79,7 +66,7 @@ app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 const DATA_FILE  = process.env.DATA_FILE  || path.join(__dirname, 'data_cache.json');
 const STATE_FILE = process.env.STATE_FILE || path.join(__dirname, 'state_cache.json');
 const CTRL_FILE  = process.env.CTRL_FILE  || path.join(__dirname, 'state_control.json');
-const MAKS_DATA  = TIMING.maxDataCache || 500;
+const MAKS_DATA  = 500;
 
 function loadJson(filePath, fallback) {
     try {
@@ -101,7 +88,6 @@ function saveJson(filePath, data) {
 let sensorDataList = loadJson(DATA_FILE, []);
 logger.info(`📂 Loaded ${sensorDataList.length} data entries dari cache`);
 
-// [FIX-3] statusRunning SELALU mulai true kecuali user benar-benar pernah stop manual
 const savedState  = loadJson(STATE_FILE, { running: true, stopOlehUser: false });
 let stopOlehUser  = savedState.stopOlehUser || false;
 let statusRunning = stopOlehUser ? (savedState.running ?? true) : true;
@@ -110,12 +96,11 @@ if (!stopOlehUser && !statusRunning) {
     statusRunning = true;
     logger.info('[FIX-3] statusRunning dipaksa TRUE (non-user stop dari cache diabaikan)');
 }
-
 logger.info(`📋 statusRunning=${statusRunning} stopOlehUser=${stopOlehUser}`);
 
 function persistState() { saveJson(STATE_FILE, { running: statusRunning, stopOlehUser }); }
+function persistData()  { saveJson(DATA_FILE, sensorDataList.slice(0, MAKS_DATA)); }
 
-function persistData() { saveJson(DATA_FILE, sensorDataList.slice(0, MAKS_DATA)); }
 let _persistDataTimer = null;
 function debouncePersistData() {
     if (_persistDataTimer) clearTimeout(_persistDataTimer);
@@ -123,18 +108,20 @@ function debouncePersistData() {
 }
 
 // ── CONTROL STATE ─────────────────────────────────────────────────────────────
+const MODES = { AUTO: 'AUTO', MANUAL: 'MANUAL' };
+
 const DEFAULT_CTRL = {
-    mode:          CFG.modes.AUTO,
-    lampu:         CFG.modes.AUTO,
-    kipas:         CFG.modes.AUTO,
-    motor:         CFG.motorStates.IDLE,
+    mode:          MODES.AUTO,
+    lampu:         MODES.AUTO,
+    kipas:         MODES.AUTO,
+    motor:         'IDLE',
     failsafe:      false,
     lastUpdateAt:  null,
     lastUpdatedBy: null,
 };
 
 let ctrlState = Object.assign({}, DEFAULT_CTRL, loadJson(CTRL_FILE, {}));
-ctrlState.motor = CFG.motorStates.IDLE; // Motor tidak persist TRIGGER
+ctrlState.motor = 'IDLE';
 
 function persistCtrl() { saveJson(CTRL_FILE, ctrlState); }
 
@@ -143,12 +130,7 @@ const CMD_HISTORY_MAX = 200;
 const cmdHistory = [];
 
 function logCmd(device, action, source, result, reason) {
-    const entry = {
-        ts: new Date().toISOString(),
-        device, action, source,
-        result,
-        reason: reason || null,
-    };
+    const entry = { ts: new Date().toISOString(), device, action, source, result, reason: reason || null };
     cmdHistory.unshift(entry);
     if (cmdHistory.length > CMD_HISTORY_MAX) cmdHistory.pop();
     logger.info(`[CMD] ${device} → ${action} (${source}) = ${result}${reason ? ' — ' + reason : ''}`);
@@ -217,13 +199,7 @@ app.get('/api/events', (req, res) => {
 // ── ESP ONLINE DETECTION ──────────────────────────────────────────────────────
 let waktuDataTerakhir = null;
 let _espWasOnline     = false;
-
-// [FIX-1] Dinaikkan dari 20000 → 45000 ms
-// Alasan: ESP kirim tiap 15 detik. Timeout 20 detik hanya beri jeda 5 detik.
-// Jika satu paket terlambat (jitter WiFi / MQTT reconnect), langsung dianggap offline
-// → statusRunning = false → data berikutnya dibuang di prosesData().
-// 45 detik = 3× interval sensor = margin aman.
-const ESP_TIMEOUT_MS = 45000;
+const ESP_TIMEOUT_MS  = 45000;  // 3× interval sensor 15 detik
 
 function espOnline() {
     return waktuDataTerakhir !== null &&
@@ -247,24 +223,25 @@ setInterval(() => {
 }, 2000);
 
 // ── FAILSAFE CHECK ────────────────────────────────────────────────────────────
+const SUHU_FAILSAFE_AKTIF  = 39.5;
+const SUHU_FAILSAFE_CLEAR  = 38.5;
+
 function checkFailsafe(suhu) {
     const prev = ctrlState.failsafe;
 
-    if (!ctrlState.failsafe && suhu >= SUHU.failsafeAktif) {
-        logger.warn(`🚨 FAILSAFE AKTIF — suhu=${suhu}°C >= ${SUHU.failsafeAktif}°C`);
+    if (!ctrlState.failsafe && suhu >= SUHU_FAILSAFE_AKTIF) {
+        logger.warn(`🚨 FAILSAFE AKTIF — suhu=${suhu}°C`);
         ctrlState.failsafe = true;
-
-        if (ctrlState.mode === CFG.modes.MANUAL) {
-            ctrlState.mode  = CFG.modes.AUTO;
-            ctrlState.lampu = CFG.modes.AUTO;
-            ctrlState.kipas = CFG.modes.AUTO;
-            publishMqttCmd('lampu', { state: CFG.modes.AUTO });
-            publishMqttCmd('kipas', { state: CFG.modes.AUTO });
+        if (ctrlState.mode === MODES.MANUAL) {
+            ctrlState.mode  = MODES.AUTO;
+            ctrlState.lampu = MODES.AUTO;
+            ctrlState.kipas = MODES.AUTO;
+            firebaseWriteCmd({ lampu: 'AUTO', kipas: 'AUTO', motor: false });
             logCmd('SYSTEM', 'FAILSAFE_OVERRIDE', 'server', 'FAILSAFE_OVERRIDE', `suhu=${suhu}`);
         }
         persistCtrl();
-    } else if (ctrlState.failsafe && suhu < SUHU.failsafeClear) {
-        logger.info(`✅ Failsafe clear — suhu=${suhu}°C < ${SUHU.failsafeClear}°C`);
+    } else if (ctrlState.failsafe && suhu < SUHU_FAILSAFE_CLEAR) {
+        logger.info(`✅ Failsafe clear — suhu=${suhu}°C`);
         ctrlState.failsafe = false;
         persistCtrl();
     }
@@ -278,19 +255,15 @@ function checkFailsafe(suhu) {
 function parseNum(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
 let slotTerakhir = null;
 
-// [FIX-5] Diagnostik: catat setiap message MQTT yang masuk
-let lastMqttTopic     = null;
-let lastMqttReceived  = null;
-let totalMqttReceived = 0;
+// Catat data terakhir dari Firebase untuk dedup (cegah proses data yang sama 2x)
+let lastFbDataHash = null;
 
 function prosesData(raw) {
     waktuDataTerakhir = Date.now();
 
     if (!statusRunning && !stopOlehUser) { statusRunning = true; persistState(); }
 
-    // [FIX-2] Throttle slot 10 detik — sebelumnya 15 detik (terlalu ketat)
-    // Jika ESP burst reconnect, dua pesan di slot 15 detik yang sama → pesan kedua dibuang.
-    // Dengan 10 detik, lebih banyak data yang lolos.
+    // Throttle slot 10 detik
     const now  = new Date();
     const slot = Math.floor(now.getUTCSeconds() / 10) * 10;
     now.setUTCSeconds(slot, 0);
@@ -300,11 +273,7 @@ function prosesData(raw) {
 
     if (!statusRunning) { logger.debug('⏸️  STOP — data dibuang'); return null; }
 
-    // ── NORMALISASI FIELD ─────────────────────────────────────────────────────
-    // Arduino (inkubatur.ino publishSensor) kirim field BAHASA INGGRIS:
-    //   temperature (string "37.50"), humidity (string "60.0"),
-    //   L12 "ACTIVE"/"IDLE", L3 "YES", fan "ACTIVE"/"IDLE",
-    //   motor "ACTIVE"/"IDLE", modeLampu "AUTO"/"MANUAL", modeFan "AUTO"/"MANUAL"
+    // Normalisasi field (ESP32 kirim field bahasa Inggris — sesuai kirimKeFirebase())
     const suhuVal  = parseNum(raw.suhu  ?? raw.temperature);
     const humiVal  = parseNum(raw.humi  ?? raw.humidity);
 
@@ -357,10 +326,10 @@ function prosesData(raw) {
     if (sensorDataList.length > MAKS_DATA) sensorDataList = sensorDataList.slice(0, MAKS_DATA);
 
     logger.info(
-        `💾 [SENSOR READ] Suhu:${payload.suhu}°C Humi:${payload.humi}% ` +
+        `💾 [SENSOR] Suhu:${payload.suhu}°C Humi:${payload.humi}% ` +
         `L12:${payload.lampu12} L3:${payload.lampu3} Kipas:${payload.kipas} ` +
         `Motor:${payload.motor} State:${payload.state} ` +
-        `EmergLock:${payload.emergency} SensorErr:${payload.sensorErr} SD:${payload.sdStatus}`
+        `Emergency:${payload.emergency} SensorErr:${payload.sensorErr} SD:${payload.sdStatus}`
     );
 
     checkFailsafe(suhuVal);
@@ -369,120 +338,117 @@ function prosesData(raw) {
     return payload;
 }
 
-// ── MQTT CLIENT ───────────────────────────────────────────────────────────────
-const MQTT_HOST  = process.env.MQTT_HOST;
-const MQTT_USER  = process.env.MQTT_USER;
-const MQTT_PASS  = process.env.MQTT_PASS;
+// ── FIREBASE CONFIG ───────────────────────────────────────────────────────────
+const FB_HOST    = process.env.FB_HOST;
+const FB_API_KEY = process.env.FB_API_KEY;
 
-let mqttClientGlobal = null;
+// Statistik Firebase untuk /api/debug
+let fbPollCount    = 0;
+let fbPollOk       = 0;
+let fbPollFail     = 0;
+let fbLastPollAt   = null;
+let fbConnected    = false;
 
-const KNOWN_SUBSCRIBE_TOPICS = [
-    MQTT.topicSensor,
-    MQTT.topicState,
-    MQTT.topicNotif,
-    MQTT.topicLog,
-];
+// ── FIREBASE HTTP HELPER ──────────────────────────────────────────────────────
+function fbRequest(method, fbPath, body) {
+    return new Promise((resolve, reject) => {
+        if (!FB_HOST || !FB_API_KEY) {
+            return reject(new Error('FB_HOST / FB_API_KEY belum di-set di .env'));
+        }
 
-function publishMqttCmd(device, payload) {
-    if (!mqttClientGlobal || !mqttClientGlobal.connected) {
-        logger.warn(`[MQTT] Tidak terhubung — command ${device} diabaikan`);
-        return false;
-    }
+        const url = `https://${FB_HOST}${fbPath}?auth=${FB_API_KEY}`;
+        const bodyStr = body ? JSON.stringify(body) : null;
 
-    const topicMap = {
-        lampu: MQTT.topicCmdLampu,
-        kipas: MQTT.topicCmdKipas,
-        motor: MQTT.topicCmdMotor,
-    };
-    const topic = topicMap[device];
-    if (!topic) {
-        logger.warn(`[MQTT] Device tidak dikenal: ${device}`);
-        return false;
-    }
+        const options = {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+        };
+        if (bodyStr) options.headers['Content-Length'] = Buffer.byteLength(bodyStr);
 
-    const msg = JSON.stringify(payload);
-    mqttClientGlobal.publish(topic, msg, { qos: 1 }, err => {
-        if (err) logger.error(`[MQTT PUBLISH ERROR] ${topic}: ${err.message}`);
-        else     logger.info(`[MQTT PUBLISH OK] ${topic} → ${msg}`);
+        const req = https.request(url, options, (res) => {
+            let data = '';
+            res.on('data', chunk => data += chunk);
+            res.on('end', () => {
+                if (res.statusCode >= 200 && res.statusCode < 300) {
+                    resolve(data);
+                } else {
+                    reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 100)}`));
+                }
+            });
+        });
+
+        req.on('error', reject);
+        req.setTimeout(8000, () => { req.destroy(); reject(new Error('Timeout 8s')); });
+
+        if (bodyStr) req.write(bodyStr);
+        req.end();
     });
-    return true;
 }
 
-if (MQTT_HOST && MQTT_USER && MQTT_PASS) {
-    logger.info(`[MQTT] Connecting ke ${MQTT_HOST}:8883 ...`);
+// ── FIREBASE POLLING (baca sensor) ───────────────────────────────────────────
+// Interval 5 detik — ESP32 tulis tiap 15 detik, polling 5 detik cukup responsif
+const FB_POLL_INTERVAL_MS = 5000;
 
-    const client = mqtt.connect(`mqtts://${MQTT_HOST}:8883`, {
-        username:            MQTT_USER,
-        password:            MQTT_PASS,
-        rejectUnauthorized:  true,
-        reconnectPeriod:     5000,
-        keepalive:           30,
-        connectTimeout:      15000,
-    });
+async function pollFirebaseSensor() {
+    try {
+        fbPollCount++;
+        const raw = await fbRequest('GET', '/inkubator/sensor.json');
+        fbLastPollAt = new Date().toISOString();
 
-    client.on('connect', () => {
-        mqttClientGlobal = client;
-        logger.info(`✅ [MQTT CONNECT OK] Broker: ${MQTT_HOST}`);
-
-        client.subscribe(KNOWN_SUBSCRIBE_TOPICS, { qos: 0 }, (err, granted) => {
-            if (err) {
-                logger.error('[MQTT SUBSCRIBE ERROR]', err.message);
-            } else {
-                granted.forEach(g => logger.info(`✅ [MQTT SUBSCRIBE OK] ${g.topic} qos=${g.qos}`));
-            }
-        });
-    });
-
-    client.on('message', (topic, message) => {
-        if (!KNOWN_SUBSCRIBE_TOPICS.includes(topic)) {
-            logger.warn(`[MQTT UNKNOWN TOPIC] ${topic} — pesan diabaikan`);
+        if (!raw || raw === 'null') {
+            logger.debug('[FB] /inkubator/sensor kosong (null)');
             return;
         }
 
-        // [FIX-5] Diagnostik: catat tiap message MQTT masuk
-        lastMqttTopic     = topic;
-        lastMqttReceived  = new Date().toISOString();
-        totalMqttReceived++;
+        const parsed = JSON.parse(raw);
 
-        const rawStr = message.toString();
-        logger.debug(`[MQTT MSG] ${topic}: ${rawStr.slice(0, 120)}`);
-
-        // [FIX-5] Log message pertama kali di level INFO agar selalu terlihat
-        if (totalMqttReceived === 1) {
-            logger.info(`[MQTT FIRST MESSAGE] topic=${topic} payload=${rawStr.slice(0, 200)}`);
+        // Dedup: ESP hanya update tiap 15 detik, server poll tiap 5 detik.
+        // Cegah proses data yang sama 3× dengan hash waktu+suhu
+        const hash = `${parsed.waktu}|${parsed.temperature}|${parsed.humidity}`;
+        if (hash === lastFbDataHash) {
+            logger.debug('[FB] Data sama — skip (no change)');
+            return;
         }
+        lastFbDataHash = hash;
 
-        try {
-            const parsed = JSON.parse(rawStr);
+        fbPollOk++;
+        fbConnected = true;
+        logger.debug(`[FB] Data baru: ${raw.slice(0, 100)}`);
+        prosesData(parsed);
 
-            if (topic === MQTT.topicSensor) {
-                prosesData(parsed);
+    } catch (err) {
+        fbPollFail++;
+        fbConnected = false;
+        logger.warn(`[FB POLL ERROR] ${err.message}`);
+    }
+}
 
-            } else if (topic === MQTT.topicState) {
-                logger.info(`[MQTT STATE] Arduino state: ${rawStr.slice(0, 80)}`);
-                broadcast('arduinoState', { arduinoState: parsed });
+// ── FIREBASE WRITE CMD ────────────────────────────────────────────────────────
+// Menggantikan publishMqttCmd — tulis perintah ke /inkubator/cmd.json
+// ESP32 baca node ini tiap 5 detik via bacaPrintahFirebase()
+//
+// Format cmd (sesuai prosesFirebaseCmd di .ino):
+//   { lampu: "ON"|"OFF"|"AUTO", kipas: "ON"|"OFF"|"AUTO", motor: true|false }
+//
+// Strategi: selalu kirim state lengkap saat ada perubahan satu device,
+//           supaya node Firebase selalu punya semua field.
 
-            } else if (topic === MQTT.topicNotif) {
-                logger.warn(`[MQTT NOTIF] ${rawStr}`);
-                broadcast('notif', parsed);
+async function firebaseWriteCmd(patch) {
+    // Bangun cmd penuh dari ctrlState + patch
+    const cmd = {
+        lampu: patch.lampu  !== undefined ? patch.lampu  : (ctrlState.lampu  || 'AUTO'),
+        kipas: patch.kipas  !== undefined ? patch.kipas  : (ctrlState.kipas  || 'AUTO'),
+        motor: patch.motor  !== undefined ? patch.motor  : false,
+    };
 
-            } else if (topic === MQTT.topicLog) {
-                logger.debug(`[MQTT LOG] ${rawStr.slice(0, 80)}`);
-            }
-
-        } catch (err) {
-            logger.error(`[MQTT PARSE ERROR] ${topic}: ${err.message} | raw: ${rawStr.slice(0, 100)}`);
-        }
-    });
-
-    client.on('error',     err => logger.error(`[MQTT ERROR] ${err.message}`));
-    client.on('offline',   ()  => { logger.warn('[MQTT OFFLINE] Koneksi broker terputus'); mqttClientGlobal = null; });
-    client.on('reconnect', ()  => logger.info('[MQTT RECONNECT] Mencoba kembali ke broker...'));
-    client.on('close',     ()  => { logger.warn('[MQTT CLOSE] Koneksi ditutup'); mqttClientGlobal = null; });
-    client.on('end',       ()  => logger.warn('[MQTT END] Sesi berakhir'));
-
-} else {
-    logger.warn('[WARN] MQTT tidak dikonfigurasi (MQTT_HOST/USER/PASS kosong). Mode HTTP-only aktif.');
+    try {
+        await fbRequest('PUT', '/inkubator/cmd.json', cmd);
+        logger.info(`[FB CMD] PUT /inkubator/cmd.json → ${JSON.stringify(cmd)}`);
+        return true;
+    } catch (err) {
+        logger.warn(`[FB CMD ERROR] ${err.message}`);
+        return false;
+    }
 }
 
 // ── CONTROL COMMAND PROCESSOR ─────────────────────────────────────────────────
@@ -491,7 +457,7 @@ function processControlCommand(clientId, device, action, source) {
         return logCmd(device, action, source, 'REJECTED', 'anti-spam rate limit');
     }
 
-    if (ctrlState.failsafe && ctrlState.mode === CFG.modes.AUTO && action !== CFG.modes.AUTO) {
+    if (ctrlState.failsafe && ctrlState.mode === MODES.AUTO && action !== MODES.AUTO) {
         return logCmd(device, action, source, 'REJECTED', 'failsafe aktif — hanya AUTO diizinkan');
     }
 
@@ -500,46 +466,47 @@ function processControlCommand(clientId, device, action, source) {
         return logCmd(device, action, source, 'REJECTED', 'emergency lock aktif — lampu tidak bisa ON');
     }
 
-    let mqttPayload = null;
+    let fbPatch = null;
 
     switch (device) {
         case 'lampu':
         case 'kipas':
             if (['ON', 'OFF', 'AUTO'].includes(action)) {
                 ctrlState[device] = action;
-                mqttPayload = { state: action };
+                fbPatch = { [device]: action };
             }
             break;
         case 'motor':
             if (action === 'TRIGGER') {
-                mqttPayload = { trigger: true };
+                fbPatch = { motor: true };
             }
             break;
         default:
             return logCmd(device, action, source, 'REJECTED', 'device tidak dikenal');
     }
 
-    if (!mqttPayload) {
+    if (!fbPatch) {
         return logCmd(device, action, source, 'REJECTED', 'action tidak valid');
     }
 
     if (device !== 'motor') {
         ctrlState.mode = (action === 'AUTO' &&
             ctrlState.lampu === 'AUTO' &&
-            ctrlState.kipas === 'AUTO') ? CFG.modes.AUTO : CFG.modes.MANUAL;
+            ctrlState.kipas === 'AUTO') ? MODES.AUTO : MODES.MANUAL;
     }
 
     ctrlState.lastUpdateAt  = new Date().toISOString();
     ctrlState.lastUpdatedBy = source;
     persistCtrl();
 
-    const mqttOk = publishMqttCmd(device, mqttPayload);
+    // Kirim ke Firebase (non-blocking)
+    firebaseWriteCmd(fbPatch).then(ok => {
+        if (!ok) logger.warn(`[CTRL] Firebase write gagal untuk ${device}:${action}`);
+    });
+
     broadcast('ctrl', { ctrlState: { ...ctrlState } });
 
-    return logCmd(device, action, source,
-        mqttOk ? 'OK' : 'OK_NO_MQTT',
-        mqttOk ? null : 'MQTT tidak terhubung'
-    );
+    return logCmd(device, action, source, 'OK', null);
 }
 
 // ── SOCKET.IO ─────────────────────────────────────────────────────────────────
@@ -557,34 +524,31 @@ if (io) {
         socket.on('control', (data) => {
             const { device, action } = data || {};
             if (!device || !action) return;
-            logger.info(`[SOCKET.IO CMD] ${socket.id} → ${device}:${action}`);
             const result = processControlCommand(socket.id, device, action, 'socket');
             socket.emit('cmdAck', result);
         });
 
         socket.on('setMode', (data) => {
             const { mode } = data || {};
-            if (mode === CFG.modes.AUTO) {
-                ctrlState.mode  = CFG.modes.AUTO;
-                ctrlState.lampu = CFG.modes.AUTO;
-                ctrlState.kipas = CFG.modes.AUTO;
+            if (mode === MODES.AUTO) {
+                ctrlState.mode  = MODES.AUTO;
+                ctrlState.lampu = MODES.AUTO;
+                ctrlState.kipas = MODES.AUTO;
                 ctrlState.lastUpdateAt  = new Date().toISOString();
                 ctrlState.lastUpdatedBy = 'socket';
                 persistCtrl();
-                publishMqttCmd('lampu', { state: CFG.modes.AUTO });
-                publishMqttCmd('kipas', { state: CFG.modes.AUTO });
+                firebaseWriteCmd({ lampu: 'AUTO', kipas: 'AUTO', motor: false });
                 broadcast('ctrl', { ctrlState: { ...ctrlState } });
                 logCmd('SYSTEM', 'SET_AUTO', 'socket', 'OK');
-                socket.emit('cmdAck', { result: 'OK', mode: CFG.modes.AUTO });
-
-            } else if (mode === CFG.modes.MANUAL) {
-                ctrlState.mode          = CFG.modes.MANUAL;
+                socket.emit('cmdAck', { result: 'OK', mode: MODES.AUTO });
+            } else if (mode === MODES.MANUAL) {
+                ctrlState.mode          = MODES.MANUAL;
                 ctrlState.lastUpdateAt  = new Date().toISOString();
                 ctrlState.lastUpdatedBy = 'socket';
                 persistCtrl();
                 broadcast('ctrl', { ctrlState: { ...ctrlState } });
                 logCmd('SYSTEM', 'SET_MANUAL', 'socket', 'OK');
-                socket.emit('cmdAck', { result: 'OK', mode: CFG.modes.MANUAL });
+                socket.emit('cmdAck', { result: 'OK', mode: MODES.MANUAL });
             }
         });
 
@@ -596,11 +560,11 @@ if (io) {
 
 // ── REST API ──────────────────────────────────────────────────────────────────
 app.get('/api/status', (_req, res) => res.json({
-    running:    statusRunning,
-    espOnline:  espOnline(),
-    lastDataAt: waktuDataTerakhir,
-    sseClients: sseClients.size,
-    mqttOk:     mqttClientGlobal?.connected ?? false,
+    running:     statusRunning,
+    espOnline:   espOnline(),
+    lastDataAt:  waktuDataTerakhir,
+    sseClients:  sseClients.size,
+    fbConnected,              // [v4-04] Ganti mqttOk → fbConnected
     ctrlState,
 }));
 
@@ -620,27 +584,26 @@ app.get('/api/data', (req, res) => {
     res.json(data);
 });
 
-app.get('/api/ctrl',  (_req, res)  => res.json(ctrlState));
+app.get('/api/ctrl', (_req, res) => res.json(ctrlState));
 
 app.post('/api/ctrl', (req, res) => {
     const { device, action, clientId } = req.body || {};
     if (!device || !action) return res.status(400).json({ ok: false, reason: 'device/action wajib diisi' });
     const result = processControlCommand(clientId || req.ip, device, action, 'http');
-    res.json({ ok: result.result === 'OK' || result.result === 'OK_NO_MQTT', ...result });
+    res.json({ ok: result.result === 'OK', ...result });
 });
 
 app.post('/api/mode', (req, res) => {
     const { mode, clientId } = req.body || {};
     if (!['AUTO', 'MANUAL'].includes(mode)) return res.status(400).json({ ok: false, reason: 'mode tidak valid' });
 
-    if (mode === CFG.modes.AUTO) {
-        ctrlState.mode  = CFG.modes.AUTO;
-        ctrlState.lampu = CFG.modes.AUTO;
-        ctrlState.kipas = CFG.modes.AUTO;
-        publishMqttCmd('lampu', { state: CFG.modes.AUTO });
-        publishMqttCmd('kipas', { state: CFG.modes.AUTO });
+    if (mode === MODES.AUTO) {
+        ctrlState.mode  = MODES.AUTO;
+        ctrlState.lampu = MODES.AUTO;
+        ctrlState.kipas = MODES.AUTO;
+        firebaseWriteCmd({ lampu: 'AUTO', kipas: 'AUTO', motor: false });
     } else {
-        ctrlState.mode = CFG.modes.MANUAL;
+        ctrlState.mode = MODES.MANUAL;
     }
 
     ctrlState.lastUpdateAt  = new Date().toISOString();
@@ -653,32 +616,32 @@ app.post('/api/mode', (req, res) => {
 
 app.get('/api/cmd-history', (_req, res) => res.json(cmdHistory));
 
-// [FIX-4] /api/debug diperkaya untuk diagnosis langsung dari browser
+// [v4-05] /api/debug — hapus mqtt block, ganti firebase block
 app.get('/api/debug', (_req, res) => res.json({
-    mqtt: {
-        connected:        mqttClientGlobal?.connected ?? false,
-        host:             process.env.MQTT_HOST || '(tidak di-set)',
-        userSet:          !!process.env.MQTT_USER,
-        passSet:          !!process.env.MQTT_PASS,
-        topics:           KNOWN_SUBSCRIBE_TOPICS,
-        lastTopic:        lastMqttTopic,
-        lastReceived:     lastMqttReceived,
-        totalReceived:    totalMqttReceived,
+    firebase: {
+        host:         FB_HOST       || '(tidak di-set)',
+        apiKeySet:    !!FB_API_KEY,
+        connected:    fbConnected,
+        pollCount:    fbPollCount,
+        pollOk:       fbPollOk,
+        pollFail:     fbPollFail,
+        lastPollAt:   fbLastPollAt,
+        pollIntervalMs: FB_POLL_INTERVAL_MS,
     },
     data: {
-        count:            sensorDataList.length,
-        lastEntry:        sensorDataList[0] || null,
-        lastDataAt:       waktuDataTerakhir,
-        espOnline:        espOnline(),
-        espTimeoutMs:     ESP_TIMEOUT_MS,
+        count:        sensorDataList.length,
+        lastEntry:    sensorDataList[0] || null,
+        lastDataAt:   waktuDataTerakhir,
+        espOnline:    espOnline(),
+        espTimeoutMs: ESP_TIMEOUT_MS,
     },
     throttle: {
         slotTerakhir,
-        slotMs:           10000,
+        slotMs: 10000,
     },
     server: {
-        uptime:           process.uptime(),
-        sseClients:       sseClients.size,
+        uptime:       process.uptime(),
+        sseClients:   sseClients.size,
         statusRunning,
         stopOlehUser,
     },
@@ -699,7 +662,7 @@ app.post('/api/control', (req, res) => {
     res.status(400).json({ ok: false, message: 'Action tidak dikenal' });
 });
 
-// ESP32 HTTP push (fallback tanpa MQTT)
+// ESP32 HTTP push fallback (jika diperlukan)
 app.post('/api/push', (req, res) => {
     try {
         const saved = prosesData(req.body);
@@ -708,12 +671,6 @@ app.post('/api/push', (req, res) => {
         logger.error('/api/push error:', err.message);
         res.status(500).json({ ok: false, reason: err.message });
     }
-});
-
-// Expose shared/config.js ke frontend
-app.get('/shared/config.js', (_req, res) => {
-    res.setHeader('Content-Type', 'application/javascript');
-    res.sendFile(path.join(__dirname, 'shared', 'config.js'));
 });
 
 // ── GRACEFUL SHUTDOWN ─────────────────────────────────────────────────────────
@@ -732,18 +689,20 @@ process.on('unhandledRejection', err => logger.error('unhandledRejection:', err)
 const PORT = process.env.PORT || 3000;
 
 srv.listen(PORT, () => {
-    logger.info(`🚀 Server v3.1 (FIXED) berjalan di port ${PORT}`);
+    logger.info(`🚀 Server v4.0 (FIREBASE) berjalan di port ${PORT}`);
     logger.info(`📡 SSE endpoint:       GET  /api/events`);
     logger.info(`🎮 Control endpoint:   POST /api/ctrl`);
     logger.info(`🔧 Debug endpoint:     GET  /api/debug`);
     logger.info(`📊 Data cache:         ${sensorDataList.length} entries`);
-    logger.info(`⚙️  Config endpoint:   GET  /shared/config.js`);
     if (io) logger.info(`⚡ Socket.IO aktif`);
-    logger.info(`📋 MQTT Topics Subscribe:`);
-    KNOWN_SUBSCRIBE_TOPICS.forEach(t => logger.info(`   → ${t}`));
-    logger.info(`📋 MQTT Topics Publish:`);
-    logger.info(`   ← ${MQTT.topicCmdLampu}`);
-    logger.info(`   ← ${MQTT.topicCmdKipas}`);
-    logger.info(`   ← ${MQTT.topicCmdMotor}`);
-    if (!MQTT_HOST) logger.error('❌ MQTT_HOST tidak di-set di .env — MQTT tidak akan connect!');
+
+    if (!FB_HOST || !FB_API_KEY) {
+        logger.error('❌ FB_HOST / FB_API_KEY tidak di-set di .env — Firebase tidak akan connect!');
+    } else {
+        logger.info(`🔥 Firebase host:      ${FB_HOST}`);
+        logger.info(`🔄 Firebase polling:   tiap ${FB_POLL_INTERVAL_MS / 1000} detik`);
+        // Mulai polling Firebase segera
+        setInterval(pollFirebaseSensor, FB_POLL_INTERVAL_MS);
+        pollFirebaseSensor(); // Poll pertama langsung
+    }
 });
