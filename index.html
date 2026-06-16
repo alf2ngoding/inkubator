@@ -16,7 +16,7 @@
     <script>
         (function() {
             var script = document.createElement('script');
-            script.src = 'https://inkubator-production.up.railway.app/socket.io/socket.io.js';
+            script.src = 'https://yuyu-production.up.railway.app/socket.io/socket.io.js';
             script.onerror = function() { window._socketIoFailed = true; };
             document.head.appendChild(script);
         })();
@@ -32,11 +32,13 @@
         window.lastSensorData     = null;
         window.lastSensorDataTime = 0;
 
-        // URL backend Railway — hardcoded
-        var BACKEND_URL = 'https://inkubator-production.up.railway.app';
+        // URL backend Railway — single source of truth
+        var BACKEND_URL = 'https://yuyu-production.up.railway.app';
         window.getApiUrl = function(path) {
             return BACKEND_URL + path;
         };
+        // Expose global agar api.js bisa baca jika perlu
+        window.BACKEND_URL = BACKEND_URL;
 
         window._toggleBusy = false;
     </script>

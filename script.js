@@ -1,12 +1,17 @@
 /**
- * script.js — Dashboard Inkubator v4.0
+ * script.js — Dashboard Inkubator v4.1
  * ======================================
- * FIXES & FEATURES:
- *   [FIX]  Data tidak masuk tabel → subscribe API 'data' event dengan benar
- *   [FIX]  "Menghubungkan..." tidak hilang → handle 'connected' event
- *   [NEW]  Tabel max 50 baris, FIFO (data lama dibuang otomatis)
- *   [NEW]  Interval masuk data ke tabel: bisa diset (15s, 30s, 1m, 2m, 5m)
- *   [NEW]  Download CSV dengan filter tanggal + range jam
+ * FIXES v4.1:
+ *   [FIX-1] CSV filter field: row.timestamp → row._ts || row.timestamp
+ *           Server menyimpan field _ts (bukan timestamp), filter tanggal/jam sekarang benar.
+ *   [FIX-2] d.waktu di-parse sebagai ISO di ctrl-last-update → langsung pakai string HH:MM:SS
+ *
+ * FEATURES (tidak berubah dari v4.0):
+ *   - Data tidak masuk tabel → subscribe API 'data' event dengan benar
+ *   - "Menghubungkan..." tidak hilang → handle 'connected' event
+ *   - Tabel max 50 baris, FIFO (data lama dibuang otomatis)
+ *   - Interval masuk data ke tabel: bisa diset (15s, 30s, 1m, 2m, 5m)
+ *   - Download CSV dengan filter tanggal + range jam
  *
  * Bergantung pada: api.js (dimuat lebih dulu), chart.js (Chart instance: window.myChart)
  */
@@ -253,14 +258,14 @@
 
                 if (startDate || endDate || startHour !== '' || endHour !== '') {
                     filtered = allData.filter(row => {
-                        // Asumsi row punya field 'timestamp' (ISO) atau 'waktu' (HH:MM:SS) + 'tanggal'
-                        const ts = row.timestamp
-                            ? new Date(row.timestamp)
-                            : null;
+                        // [FIX-1] Server simpan field _ts (ISO), bukan timestamp
+                        // Fallback ke row.timestamp untuk kompatibilitas ke depan
+                        const tsRaw = row._ts || row.timestamp;
+                        const ts = tsRaw ? new Date(tsRaw) : null;
 
-                        if (ts) {
+                        if (ts && !isNaN(ts.getTime())) {
                             const rowDate = ts.toISOString().split('T')[0]; // YYYY-MM-DD
-                            const rowHour = ts.getHours();
+                            const rowHour = ts.getUTCHours();
 
                             if (startDate && rowDate < startDate) return false;
                             if (endDate   && rowDate > endDate)   return false;
@@ -306,6 +311,12 @@
         const rows = data.map(row =>
             keys.map(k => {
                 let val = row[k];
+                // Untuk field 'tanggal' yang tidak ada di payload,
+                // ekstrak dari _ts jika tersedia
+                if (k === 'tanggal' && (val === null || val === undefined)) {
+                    const tsRaw = row._ts || row.timestamp;
+                    val = tsRaw ? tsRaw.split('T')[0] : '';
+                }
                 if (val === null || val === undefined) val = '';
                 // Escape koma dan newline untuk CSV
                 val = String(val).replace(/"/g, '""');
@@ -435,7 +446,7 @@
             }
         });
 
-        console.log('[SCRIPT] script.js v4.0 siap');
+        console.log('[SCRIPT] script.js v4.1 siap');
     });
 
 })();

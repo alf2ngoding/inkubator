@@ -1,7 +1,12 @@
 /**
- * control.js — Remote Control System v2.0
+ * control.js — Remote Control System v2.1
  * =========================================
- * Fitur:
+ * FIXES v2.1:
+ *   [FIX-1] d.waktu di-parse sebagai ISO di ctrl-last-update (onSensorData baris 234)
+ *           → Field waktu berisi "HH:MM:SS", new Date("HH:MM:SS") → Invalid Date → tampil "--"
+ *           → Sekarang langsung pakai string d.waktu tanpa parse
+ *
+ * FEATURES (tidak berubah dari v2.0):
  *   - Socket.IO realtime bidirectional (dengan SSE fallback)
  *   - State manager terpusat
  *   - Auto/Manual mode toggle
@@ -13,10 +18,10 @@
  *   - Persistence via localStorage
  *   - Optimistic UI update
  *
- * Sinkronisasi Arduino MQTT topics (TIDAK DIUBAH):
- *   inkubator/cmd/lampu → {state: "ON"|"OFF"|"AUTO"}
- *   inkubator/cmd/kipas → {state: "ON"|"OFF"|"AUTO"}
- *   inkubator/cmd/motor → {trigger: true}
+ * Sinkronisasi Arduino Firebase paths:
+ *   /inkubator/cmd/lampu → {state: "ON"|"OFF"|"AUTO"}
+ *   /inkubator/cmd/kipas → {state: "ON"|"OFF"|"AUTO"}
+ *   /inkubator/cmd/motor → {trigger: true}
  *
  * Tidak ada modifikasi pada chart.js, script.js, atau tampilan lama.
  */
@@ -100,7 +105,7 @@ function connectSocket() {
         return;
     }
 
-    const serverUrl = 'https://inkubator-production.up.railway.app';
+    const serverUrl = 'https://yuyu-production.up.railway.app';
 
     ctrlLogger.info('Socket.IO connecting:', serverUrl);
 
@@ -164,7 +169,7 @@ function connectSocket() {
             showNotif(notif.alert || notif.pesan || JSON.stringify(notif));
         });
 
-        // Arduino state dari MQTT inkubator/state
+        // Arduino state dari Firebase inkubator/state
         socketConn.on('arduinoState', (data) => {
             if (data.arduinoState) onArduinoState(data.arduinoState);
         });
@@ -200,8 +205,11 @@ function stopHttpFallback() {
 }
 
 function getApiUrl(path) {
+    if (typeof window.API !== 'undefined' && typeof window.API.apiUrl === 'function') {
+        return window.API.apiUrl(path);
+    }
     if (typeof window.getApiUrl === 'function') return window.getApiUrl(path);
-    return 'https://inkubator-production.up.railway.app' + path;
+    return 'https://yuyu-production.up.railway.app' + path;
 }
 
 // ─── STATE SYNC ───────────────────────────────────────────────────────────────
@@ -228,10 +236,10 @@ function syncCtrlState(remote) {
 // ─── SENSOR DATA HANDLER ──────────────────────────────────────────────────────
 function onSensorData(d) {
     if (!d) return;
-    // Update status chip last update
+    // [FIX-1] d.waktu berformat "HH:MM:SS" — langsung pakai string, jangan parse ke Date
     const el = document.getElementById('ctrl-last-update');
     if (el) {
-        const t = d.waktu ? new Date(d.waktu).toLocaleTimeString('id-ID', { hour12: false }) : '--';
+        const t = d.waktu || '--';
         el.textContent = `UPDATE: ${t}`;
     }
     // Sync mode badges dari data sensor (Arduino melaporkan modeLampu / modeKipas)
@@ -241,7 +249,7 @@ function onSensorData(d) {
 }
 
 function onArduinoState(s) {
-    // Arduino melaporkan state internal (dari MQTT inkubator/state)
+    // Arduino melaporkan state internal (dari Firebase inkubator/state)
     if (s.emergency) {
         const emergencyEl = document.getElementById('ctrl-emergency-active');
         if (emergencyEl) emergencyEl.style.display = 'flex';
@@ -397,312 +405,306 @@ function setCardBusy(device, busy) {
 
 // ─── RENDER CONTROL UI ────────────────────────────────────────────────────────
 function renderControlUI() {
-    const isManual = ctrlState.mode === 'MANUAL';
+    const isManual   = ctrlState.mode === 'MANUAL';
+    const isFailsafe = ctrlState.failsafe;
 
     // Mode buttons
-    const btnAuto   = document.getElementById('mode-btn-auto');
-    const btnManual = document.getElementById('mode-btn-manual');
+    const btnAuto   = document.getElementById('ctrl-btn-mode-auto');
+    const btnManual = document.getElementById('ctrl-btn-mode-manual');
     if (btnAuto) {
         btnAuto.classList.toggle('active', !isManual);
-        btnAuto.classList.toggle('auto',    !isManual);
+        btnAuto.classList.toggle('auto', !isManual);
     }
     if (btnManual) {
         btnManual.classList.toggle('active', isManual);
         btnManual.classList.toggle('manual', isManual);
     }
 
-    // Enable/disable control buttons
-    const controlBtns = document.querySelectorAll('.ctrl-btn, .ctrl-btn-trigger');
-    controlBtns.forEach(btn => {
-        btn.disabled = !isManual || ctrlState.failsafe;
-    });
+    // Failsafe badge di mode bar
+    const fsBadge = document.getElementById('ctrl-failsafe-badge');
+    if (fsBadge) {
+        fsBadge.textContent = isFailsafe ? 'FAILSAFE AKTIF' : 'FAILSAFE: OFF';
+        fsBadge.className   = 'failsafe-badge ' + (isFailsafe ? 'active' : 'inactive');
+    }
 
-    // Toggle switches
+    // Enable / disable tombol kontrol
+    const canControl = isManual && !isFailsafe;
     ['lampu', 'kipas'].forEach(dev => {
-        const sw = document.getElementById(`ctrl-toggle-${dev}`);
-        if (sw) {
-            sw.disabled = !isManual || ctrlState.failsafe;
-            sw.checked  = (ctrlState[dev] === 'ON');
-        }
-        updateDeviceStatus(dev, ctrlState[dev] || 'AUTO');
+        ['on', 'off', 'auto'].forEach(act => {
+            const btn = document.getElementById(`ctrl-btn-${dev}-${act}`);
+            if (btn) btn.disabled = !canControl;
+        });
+        const tog = document.getElementById(`ctrl-toggle-${dev}`);
+        if (tog) tog.disabled = !canControl;
     });
 
+    const motorBtn = document.getElementById('ctrl-btn-motor-trigger');
+    if (motorBtn) motorBtn.disabled = !canControl;
+
+    // Update device status sesuai ctrlState
+    updateDeviceStatus('lampu', ctrlState.lampu);
+    updateDeviceStatus('kipas', ctrlState.kipas);
     updateDeviceStatus('motor', ctrlState.motor);
 
-    // Failsafe badge
-    renderFailsafeAlert();
+    // Sync toggle state
+    ['lampu', 'kipas'].forEach(dev => {
+        const tog = document.getElementById(`ctrl-toggle-${dev}`);
+        if (tog) tog.checked = ctrlState[dev] === 'ON';
+    });
 
-    // Manual timeout bar
-    renderManualTimeout();
+    // Status chips
+    const espChip = document.getElementById('ctrl-chip-esp');
+    if (espChip) {
+        const online = window.espSedangOnline ?? false;
+        espChip.textContent = online ? 'ESP: ONLINE' : 'ESP: OFFLINE';
+        espChip.className   = 'status-chip ' + (online ? 'chip-online' : 'chip-offline');
+    }
 
-    // Mode chip di status panel
     const modeChip = document.getElementById('ctrl-chip-mode');
     if (modeChip) {
-        modeChip.textContent = isManual ? 'MANUAL MODE' : 'AUTO MODE';
+        modeChip.textContent = isManual ? 'MODE: MANUAL' : 'MODE: AUTO';
         modeChip.className   = 'status-chip ' + (isManual ? 'chip-manual' : 'chip-auto');
+    }
+
+    // Manual timeout bar
+    if (isManual && manualStartedAt > 0) {
+        const elapsed  = Date.now() - manualStartedAt;
+        const pct      = Math.min(100, (elapsed / MANUAL_TIMEOUT_MS) * 100);
+        const fill     = document.getElementById('ctrl-manual-fill');
+        const timeLeft = document.getElementById('ctrl-manual-timeleft');
+        if (fill) fill.style.width = pct + '%';
+        if (timeLeft) {
+            const remain = Math.max(0, MANUAL_TIMEOUT_MS - elapsed);
+            const mm = Math.floor(remain / 60000);
+            const ss = Math.floor((remain % 60000) / 1000);
+            timeLeft.textContent = `${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')} tersisa`;
+        }
+    }
+
+    // System dot
+    const sysDot = document.getElementById('ctrl-dot-system');
+    if (sysDot) {
+        sysDot.className = 'ctrl-status-dot ' + (isFailsafe ? 'busy' : isManual ? 'auto' : 'on');
     }
 }
 
 function renderFailsafeAlert() {
-    const badge = document.getElementById('ctrl-failsafe-badge');
-    if (badge) {
-        badge.className = 'failsafe-badge ' + (ctrlState.failsafe ? 'active' : 'inactive');
-        badge.textContent = ctrlState.failsafe ? '⚠ FAILSAFE AKTIF' : 'FAILSAFE: CLEAR';
-    }
-    const emergencyBar = document.getElementById('ctrl-emergency-active');
-    if (emergencyBar) {
-        emergencyBar.style.display = ctrlState.failsafe ? 'flex' : 'none';
-    }
+    const alertEl = document.getElementById('ctrl-emergency-active');
+    if (!alertEl) return;
+    alertEl.style.display = ctrlState.failsafe ? 'flex' : 'none';
 }
 
-let _manualTimeoutTimer = null;
-
-function renderManualTimeout() {
-    const bar    = document.getElementById('ctrl-manual-timeout-fill');
-    const label  = document.getElementById('ctrl-manual-timeout-label');
-    if (!bar || !label) return;
-
-    if (ctrlState.mode !== 'MANUAL' || manualStartedAt === 0) {
-        bar.style.width = '0%';
-        label.textContent = '';
-        if (_manualTimeoutTimer) { clearInterval(_manualTimeoutTimer); _manualTimeoutTimer = null; }
-        return;
-    }
-
-    function tick() {
-        const elapsed  = Date.now() - manualStartedAt;
-        const pct      = Math.min(100, (elapsed / MANUAL_TIMEOUT_MS) * 100);
-        const remaining = Math.max(0, MANUAL_TIMEOUT_MS - elapsed);
-        const rm = Math.ceil(remaining / 60000);
-        bar.style.width = pct + '%';
-        label.textContent = `AUTO kembali dalam ${rm} mnt`;
-
-        if (remaining <= 0) {
-            // Arduino sudah auto-reset — sync state
-            ctrlState.mode = 'AUTO';
-            ctrlState.lampu = 'AUTO';
-            ctrlState.kipas = 'AUTO';
-            savePersistedCtrl();
-            renderControlUI();
-            if (_manualTimeoutTimer) { clearInterval(_manualTimeoutTimer); _manualTimeoutTimer = null; }
-        }
-    }
-
-    tick();
-    if (!_manualTimeoutTimer) {
-        _manualTimeoutTimer = setInterval(tick, 10000);
-    }
+// ─── CONN STATUS ──────────────────────────────────────────────────────────────
+function updateConnStatus(connected) {
+    const chip = document.getElementById('ctrl-chip-conn');
+    if (!chip) return;
+    chip.textContent = connected ? 'CONN: OK' : 'CONN: ERR';
+    chip.className   = 'status-chip ' + (connected ? 'chip-online' : 'chip-offline');
 }
 
-// ─── CMD LOG ──────────────────────────────────────────────────────────────────
+// ─── COMMAND LOG ──────────────────────────────────────────────────────────────
 function addCmdLog(device, action, result, reason) {
-    const entry = {
-        ts: new Date().toLocaleTimeString('id-ID', { hour12: false }),
-        device, action, result, reason,
-    };
-    cmdLog.unshift(entry);
-    if (cmdLog.length > CMD_LOG_MAX) cmdLog.pop();
-    renderCmdLog();
-}
+    const now = new Date();
+    const ts  = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
 
-function renderCmdLog() {
+    cmdLog.unshift({ ts, device, action, result, reason });
+    if (cmdLog.length > CMD_LOG_MAX) cmdLog.pop();
+
     const container = document.getElementById('ctrl-log-entries');
     if (!container) return;
 
-    const frag = document.createDocumentFragment();
-    cmdLog.slice(0, 20).forEach(e => {
-        const div = document.createElement('div');
-        div.className = 'log-entry';
-        const resultClass = e.result === 'OK' || e.result === 'OK' ? 'ok'
-                          : e.result === 'REJECTED' || e.result === 'ERROR' ? 'rejected'
-                          : e.result === 'FAILSAFE_OVERRIDE' ? 'override' : '';
-        div.innerHTML = `
-            <span class="log-ts">${e.ts}</span>
-            <span class="log-dev">${e.device}</span>
-            <span class="log-act">${e.action}</span>
-            <span class="log-result ${resultClass}">${e.result}</span>
-            ${e.reason ? `<span class="log-reason">${e.reason}</span>` : ''}
-        `;
-        frag.appendChild(div);
-    });
-    container.innerHTML = '';
-    container.appendChild(frag);
-}
+    const resultClass = result === 'OK' ? 'ok' : result === 'PENDING' ? '' : 'rejected';
 
-// ─── CONNECTION STATUS ────────────────────────────────────────────────────────
-function updateConnStatus(online) {
-    const chip = document.getElementById('ctrl-chip-conn');
-    if (!chip) return;
-    chip.textContent  = online ? 'HTTP: ONLINE' : 'HTTP: OFFLINE';
-    chip.className    = 'status-chip ' + (online ? 'chip-online' : 'chip-offline');
+    const entry = document.createElement('div');
+    entry.className = 'log-entry';
+    entry.innerHTML = `
+        <span class="log-ts">${ts}</span>
+        <span class="log-dev">${device}</span>
+        <span class="log-act">${action}</span>
+        <span class="log-result ${resultClass}">${result}</span>
+        ${reason ? `<span class="log-reason">${reason}</span>` : ''}
+    `;
+
+    container.prepend(entry);
+
+    // Trim log entries di DOM
+    while (container.children.length > CMD_LOG_MAX) {
+        container.removeChild(container.lastChild);
+    }
 }
 
 // ─── NOTIF ────────────────────────────────────────────────────────────────────
 function showNotif(msg) {
-    const el = document.getElementById('ctrl-notif-banner');
-    if (!el) return;
-    el.textContent = '⚠ ' + msg;
-    el.style.display = 'block';
-    setTimeout(() => { el.style.display = 'none'; }, 8000);
+    ctrlLogger.warn('[NOTIF]', msg);
+    // Tampilkan di log sebagai system entry
+    addCmdLog('NOTIF', msg.slice(0, 30), 'WARN', null);
 }
 
 // ─── CLIENT ID ────────────────────────────────────────────────────────────────
 function getClientId() {
-    let id = sessionStorage.getItem('ctrlClientId');
+    let id = sessionStorage.getItem('inkClientId');
     if (!id) {
         id = 'web-' + Math.random().toString(36).slice(2, 10);
-        sessionStorage.setItem('ctrlClientId', id);
+        sessionStorage.setItem('inkClientId', id);
     }
     return id;
 }
 
-// ─── BUILD HTML — inject control panel ke DOM ─────────────────────────────────
+// ─── BUILD CONTROL PANEL HTML ─────────────────────────────────────────────────
 function buildControlPanel() {
     const container = document.getElementById('remote-control-section');
     if (!container) {
-        ctrlLogger.warn('Element #remote-control-section tidak ditemukan');
+        ctrlLogger.warn('Element #remote-control-section tidak ditemukan di DOM');
         return;
     }
 
     container.innerHTML = `
-        <!-- Notif Banner -->
-        <div id="ctrl-notif-banner" style="display:none;padding:10px 16px;background:rgba(239,68,68,0.12);
-             border:1px solid rgba(239,68,68,0.3);border-radius:6px;color:#ef4444;font-size:11px;
-             letter-spacing:1px;margin-bottom:16px;"></div>
-
-        <!-- Status Panel -->
-        <div class="status-panel">
-            <span id="ctrl-chip-conn"   class="status-chip chip-online">HTTP: ONLINE</span>
-            <span id="ctrl-chip-mode"   class="status-chip chip-auto">AUTO MODE</span>
-            <span id="ctrl-failsafe-badge" class="failsafe-badge inactive">FAILSAFE: CLEAR</span>
-            <span id="ctrl-chip-fb" class="status-chip chip-neutral">FIREBASE</span>
-            <span id="ctrl-last-update" class="status-chip chip-neutral" style="margin-left:auto;">--</span>
-        </div>
-
-        <!-- Emergency Bar (hidden by default) -->
-        <div id="ctrl-emergency-active" class="emergency-bar" style="display:none;">
-            <span class="emergency-bar-label">⚠ KONDISI BAHAYA — FAILSAFE OVERRIDE AKTIF — SEMUA DEVICE KEMBALI KE AUTO</span>
-            <button class="btn-emergency-off" onclick="window._ctrlEmergencyOff()">RESET AUTO</button>
-        </div>
-
-        <!-- Mode Bar -->
-        <div class="mode-bar">
-            <span class="mode-label">MODE KONTROL</span>
-            <div class="mode-btn-group">
-                <button id="mode-btn-auto"   class="mode-btn active auto"
-                    onclick="window._ctrlSetMode('AUTO')">AUTO</button>
-                <button id="mode-btn-manual" class="mode-btn"
-                    onclick="window._ctrlSetMode('MANUAL')">MANUAL</button>
-            </div>
-            <div class="manual-timeout-row" id="ctrl-manual-timeout-row">
-                <span id="ctrl-manual-timeout-label" style="white-space:nowrap;"></span>
-                <div class="manual-timeout-bar">
-                    <div class="manual-timeout-fill" id="ctrl-manual-timeout-fill" style="width:0%;"></div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Control Grid -->
-        <div class="control-grid">
-
-            <!-- Lampu 1+2 -->
-            <div class="ctrl-card" id="ctrl-card-lampu">
-                <div class="ctrl-card-header">
-                    <span class="ctrl-device-name">Lampu 1+2</span>
-                    <span class="ctrl-status-dot auto" id="ctrl-dot-lampu"></span>
-                </div>
-                <label class="toggle-row">
-                    <span class="toggle-label-text">Power</span>
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="ctrl-toggle-lampu" disabled
-                            onchange="window._ctrlToggle('lampu', this.checked)">
-                        <span class="toggle-track"></span>
-                    </label>
-                </label>
-                <div class="ctrl-btn-row">
-                    <button id="ctrl-btn-lampu-on"   class="ctrl-btn btn-on"   disabled
-                        onclick="window._ctrlCmd('lampu','ON')">ON</button>
-                    <button id="ctrl-btn-lampu-off"  class="ctrl-btn btn-off"  disabled
-                        onclick="window._ctrlCmd('lampu','OFF')">OFF</button>
-                    <button id="ctrl-btn-lampu-auto" class="ctrl-btn btn-auto active-auto" disabled
-                        onclick="window._ctrlCmd('lampu','AUTO')">AUTO</button>
-                </div>
-                <span class="ctrl-status-text status-auto" id="ctrl-status-lampu">◌ AUTO</span>
-                <span style="font-size:9px;color:#333;letter-spacing:0.5px;">L3 ALWAYS ON — tidak dapat dikontrol</span>
+        <div class="section-remote">
+            <div class="section-remote-title">
+                REMOTE CONTROL
+                <span class="sub-text-ctrl">Firebase → ESP32</span>
             </div>
 
-            <!-- Kipas / Fan -->
-            <div class="ctrl-card" id="ctrl-card-kipas">
-                <div class="ctrl-card-header">
-                    <span class="ctrl-device-name">Kipas / Fan</span>
-                    <span class="ctrl-status-dot auto" id="ctrl-dot-kipas"></span>
-                </div>
-                <label class="toggle-row">
-                    <span class="toggle-label-text">Power</span>
-                    <label class="toggle-switch">
-                        <input type="checkbox" id="ctrl-toggle-kipas" disabled
-                            onchange="window._ctrlToggle('kipas', this.checked)">
-                        <span class="toggle-track"></span>
-                    </label>
-                </label>
-                <div class="ctrl-btn-row">
-                    <button id="ctrl-btn-kipas-on"   class="ctrl-btn btn-on"   disabled
-                        onclick="window._ctrlCmd('kipas','ON')">ON</button>
-                    <button id="ctrl-btn-kipas-off"  class="ctrl-btn btn-off"  disabled
-                        onclick="window._ctrlCmd('kipas','OFF')">OFF</button>
-                    <button id="ctrl-btn-kipas-auto" class="ctrl-btn btn-auto active-auto" disabled
-                        onclick="window._ctrlCmd('kipas','AUTO')">AUTO</button>
-                </div>
-                <span class="ctrl-status-text status-auto" id="ctrl-status-kipas">◌ AUTO</span>
+            <!-- Status Panel -->
+            <div class="status-panel">
+                <span class="status-chip chip-neutral" id="ctrl-chip-esp">ESP: --</span>
+                <span class="status-chip chip-neutral" id="ctrl-chip-mode">MODE: --</span>
+                <span class="status-chip chip-neutral" id="ctrl-chip-fb">FB: --</span>
+                <span class="status-chip chip-neutral" id="ctrl-chip-conn">CONN: --</span>
+                <span style="font-size:10px;color:#333;letter-spacing:1px;align-self:center;" id="ctrl-last-update"></span>
             </div>
 
-            <!-- Motor -->
-            <div class="ctrl-card" id="ctrl-card-motor">
-                <div class="ctrl-card-header">
-                    <span class="ctrl-device-name">Motor Telur</span>
-                    <span class="ctrl-status-dot off" id="ctrl-dot-motor"></span>
+            <!-- Mode Bar -->
+            <div class="mode-bar">
+                <span class="mode-label">MODE</span>
+                <div class="mode-btn-group">
+                    <button class="mode-btn active auto" id="ctrl-btn-mode-auto"
+                        onclick="window._ctrlSetMode('AUTO')">AUTO</button>
+                    <button class="mode-btn" id="ctrl-btn-mode-manual"
+                        onclick="window._ctrlSetMode('MANUAL')">MANUAL</button>
                 </div>
-                <div style="font-size:10px;color:#555;letter-spacing:1px;margin-bottom:4px;">
-                    Jadwal auto: tiap 3 jam · 13 detik
-                </div>
-                <button class="ctrl-btn-trigger" id="ctrl-btn-motor-trigger" disabled
-                    onclick="window._ctrlMotorTrigger()">
-                    ▶ TRIGGER SEKARANG
+                <span class="failsafe-badge inactive" id="ctrl-failsafe-badge">FAILSAFE: OFF</span>
+            </div>
+
+            <!-- Emergency Bar -->
+            <div class="emergency-bar" id="ctrl-emergency-active" style="display:none;">
+                <span class="emergency-bar-label">⚠ FAILSAFE / EMERGENCY AKTIF</span>
+                <button class="btn-emergency-off" onclick="window._ctrlEmergencyOff()">
+                    RESET KE AUTO
                 </button>
-                <span class="ctrl-status-text" id="ctrl-status-motor">○ IDLE</span>
-                <span style="font-size:9px;color:#333;letter-spacing:0.5px;">
-                    Range aman: 36°C – 39.5°C · Emergency lock diblokir
-                </span>
             </div>
 
-            <!-- System Status -->
-            <div class="ctrl-card">
-                <div class="ctrl-card-header">
-                    <span class="ctrl-device-name">System</span>
-                    <span class="ctrl-status-dot" id="ctrl-dot-system"></span>
+            <!-- Manual Timeout Bar -->
+            <div class="manual-timeout-row" id="ctrl-manual-row" style="margin-bottom:16px;">
+                <span style="color:#333;font-size:10px;">MANUAL TIMEOUT</span>
+                <div class="manual-timeout-bar">
+                    <div class="manual-timeout-fill" id="ctrl-manual-fill" style="width:0%"></div>
                 </div>
-                <div style="display:flex;flex-direction:column;gap:6px;">
-                    <div style="display:flex;justify-content:space-between;align-items:center;">
-                        <span style="font-size:10px;color:#555;letter-spacing:1px;">FIREBASE</span>
-                        <span id="ctrl-sys-fb" style="font-size:10px;color:#444;letter-spacing:1px;">--</span>
-                    </div>
-                    <div style="display:flex;justify-content:space-between;align-items:center;">
-                        <span style="font-size:10px;color:#555;letter-spacing:1px;">SSE CLIENTS</span>
-                        <span id="ctrl-sys-sse" style="font-size:10px;color:#444;letter-spacing:1px;">--</span>
-                    </div>
-                    <div style="display:flex;justify-content:space-between;align-items:center;">
-                        <span style="font-size:10px;color:#555;letter-spacing:1px;">LAST CMD</span>
-                        <span id="ctrl-sys-lastcmd" style="font-size:10px;color:#444;letter-spacing:0.5px;max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">--</span>
-                    </div>
-                </div>
+                <span id="ctrl-manual-timeleft" style="color:#333;font-size:9px;"></span>
             </div>
 
-        </div>
+            <!-- Control Grid -->
+            <div class="control-grid">
 
-        <!-- Command Log -->
-        <div class="log-panel">
-            <div class="log-panel-title">COMMAND LOG</div>
-            <div class="log-entries" id="ctrl-log-entries"></div>
+                <!-- Lampu 1+2 -->
+                <div class="ctrl-card" id="ctrl-card-lampu">
+                    <div class="ctrl-card-header">
+                        <span class="ctrl-device-name">Lampu 1+2</span>
+                        <span class="ctrl-status-dot auto" id="ctrl-dot-lampu"></span>
+                    </div>
+                    <label class="toggle-row">
+                        <span class="toggle-label-text">Power</span>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="ctrl-toggle-lampu" disabled
+                                onchange="window._ctrlToggle('lampu', this.checked)">
+                            <span class="toggle-track"></span>
+                        </label>
+                    </label>
+                    <div class="ctrl-btn-row">
+                        <button id="ctrl-btn-lampu-on"   class="ctrl-btn btn-on"   disabled
+                            onclick="window._ctrlCmd('lampu','ON')">ON</button>
+                        <button id="ctrl-btn-lampu-off"  class="ctrl-btn btn-off"  disabled
+                            onclick="window._ctrlCmd('lampu','OFF')">OFF</button>
+                        <button id="ctrl-btn-lampu-auto" class="ctrl-btn btn-auto active-auto" disabled
+                            onclick="window._ctrlCmd('lampu','AUTO')">AUTO</button>
+                    </div>
+                    <span class="ctrl-status-text status-auto" id="ctrl-status-lampu">◌ AUTO</span>
+                    <span style="font-size:9px;color:#333;letter-spacing:0.5px;">L3 ALWAYS ON — tidak dapat dikontrol</span>
+                </div>
+
+                <!-- Kipas / Fan -->
+                <div class="ctrl-card" id="ctrl-card-kipas">
+                    <div class="ctrl-card-header">
+                        <span class="ctrl-device-name">Kipas / Fan</span>
+                        <span class="ctrl-status-dot auto" id="ctrl-dot-kipas"></span>
+                    </div>
+                    <label class="toggle-row">
+                        <span class="toggle-label-text">Power</span>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="ctrl-toggle-kipas" disabled
+                                onchange="window._ctrlToggle('kipas', this.checked)">
+                            <span class="toggle-track"></span>
+                        </label>
+                    </label>
+                    <div class="ctrl-btn-row">
+                        <button id="ctrl-btn-kipas-on"   class="ctrl-btn btn-on"   disabled
+                            onclick="window._ctrlCmd('kipas','ON')">ON</button>
+                        <button id="ctrl-btn-kipas-off"  class="ctrl-btn btn-off"  disabled
+                            onclick="window._ctrlCmd('kipas','OFF')">OFF</button>
+                        <button id="ctrl-btn-kipas-auto" class="ctrl-btn btn-auto active-auto" disabled
+                            onclick="window._ctrlCmd('kipas','AUTO')">AUTO</button>
+                    </div>
+                    <span class="ctrl-status-text status-auto" id="ctrl-status-kipas">◌ AUTO</span>
+                </div>
+
+                <!-- Motor -->
+                <div class="ctrl-card" id="ctrl-card-motor">
+                    <div class="ctrl-card-header">
+                        <span class="ctrl-device-name">Motor Telur</span>
+                        <span class="ctrl-status-dot off" id="ctrl-dot-motor"></span>
+                    </div>
+                    <div style="font-size:10px;color:#555;letter-spacing:1px;margin-bottom:4px;">
+                        Jadwal auto: tiap 3 jam · 13 detik
+                    </div>
+                    <button class="ctrl-btn-trigger" id="ctrl-btn-motor-trigger" disabled
+                        onclick="window._ctrlMotorTrigger()">
+                        ▶ TRIGGER SEKARANG
+                    </button>
+                    <span class="ctrl-status-text" id="ctrl-status-motor">○ IDLE</span>
+                    <span style="font-size:9px;color:#333;letter-spacing:0.5px;">
+                        Range aman: 36°C – 39.5°C · Emergency lock diblokir
+                    </span>
+                </div>
+
+                <!-- System Status -->
+                <div class="ctrl-card">
+                    <div class="ctrl-card-header">
+                        <span class="ctrl-device-name">System</span>
+                        <span class="ctrl-status-dot" id="ctrl-dot-system"></span>
+                    </div>
+                    <div style="display:flex;flex-direction:column;gap:6px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;">
+                            <span style="font-size:10px;color:#555;letter-spacing:1px;">FIREBASE</span>
+                            <span id="ctrl-sys-fb" style="font-size:10px;color:#444;letter-spacing:1px;">--</span>
+                        </div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;">
+                            <span style="font-size:10px;color:#555;letter-spacing:1px;">SSE CLIENTS</span>
+                            <span id="ctrl-sys-sse" style="font-size:10px;color:#444;letter-spacing:1px;">--</span>
+                        </div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;">
+                            <span style="font-size:10px;color:#555;letter-spacing:1px;">LAST CMD</span>
+                            <span id="ctrl-sys-lastcmd" style="font-size:10px;color:#444;letter-spacing:0.5px;max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">--</span>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+
+            <!-- Command Log -->
+            <div class="log-panel">
+                <div class="log-panel-title">COMMAND LOG</div>
+                <div class="log-entries" id="ctrl-log-entries"></div>
+            </div>
         </div>
     `;
 
@@ -728,14 +730,14 @@ async function pollSystemStatus() {
         if (!res.ok) return;
         const data = await res.json();
 
-        // MQTT status chip
-        const mqttChip = document.getElementById('ctrl-chip-fb');
-        if (mqttChip) {
-            mqttChip.textContent = data.fbConnected ? 'FB: ONLINE' : 'FB: OFFLINE';
-            mqttChip.className   = 'status-chip ' + (data.fbConnected ? 'chip-mqtt-ok' : 'chip-offline');
+        // Firebase status chip
+        const fbChip = document.getElementById('ctrl-chip-fb');
+        if (fbChip) {
+            fbChip.textContent = data.fbConnected ? 'FB: ONLINE' : 'FB: OFFLINE';
+            fbChip.className   = 'status-chip ' + (data.fbConnected ? 'chip-mqtt-ok' : 'chip-offline');
         }
-        const sysMqtt = document.getElementById('ctrl-sys-fb');
-        if (sysMqtt) sysMqtt.textContent = data.fbConnected ? 'ONLINE' : 'OFFLINE';
+        const sysFb = document.getElementById('ctrl-sys-fb');
+        if (sysFb) sysFb.textContent = data.fbConnected ? 'ONLINE' : 'OFFLINE';
 
         const sysSse = document.getElementById('ctrl-sys-sse');
         if (sysSse) sysSse.textContent = data.sseClients ?? '--';
@@ -745,12 +747,10 @@ async function pollSystemStatus() {
 
     } catch {}
 }
-// Dijalankan dari init() setelah panel ter-render
 
-// ─── SSE SUBSCRIPTION (subscribe ke event ctrl dari server) ──────────────────
+// ─── SSE SUBSCRIPTION ────────────────────────────────────────────────────────
 function subscribeSSECtrl() {
     if (typeof window.API !== 'undefined' && window.API.on) {
-        // Integrasikan dengan api.js jika ada
         window.API.on('ctrl', (data) => {
             if (data.ctrlState) syncCtrlState(data.ctrlState);
         });
@@ -760,13 +760,21 @@ function subscribeSSECtrl() {
         window.API.on('arduinoState', (data) => {
             if (data.arduinoState) onArduinoState(data.arduinoState);
         });
+        window.API.on('data', (data) => {
+            onSensorData(data);
+        });
         ctrlLogger.info('SSE ctrl handlers terpasang via window.API');
     } else {
-        // Fallback: buat SSE connection sendiri jika window.API tidak tersedia
         ctrlLogger.info('window.API tidak tersedia — SSE standalone');
-        // Socket.IO sudah handle ini, tidak perlu SSE ganda
     }
 }
+
+// ─── MANUAL TIMEOUT TICKER ────────────────────────────────────────────────────
+setInterval(() => {
+    if (ctrlState.mode === 'MANUAL' && manualStartedAt > 0) {
+        renderControlUI(); // update progress bar setiap detik
+    }
+}, 1000);
 
 // ─── INIT ─────────────────────────────────────────────────────────────────────
 function init() {
@@ -788,7 +796,7 @@ function init() {
         setInterval(pollSystemStatus, 5000);
     }, 500);
 
-    ctrlLogger.info('✅ Remote Control System v2.0 initialized');
+    ctrlLogger.info('✅ Remote Control System v2.1 initialized');
 }
 
 // ─── BOOT ─────────────────────────────────────────────────────────────────────

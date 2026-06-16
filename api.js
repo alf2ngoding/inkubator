@@ -16,16 +16,27 @@
     }
 
     // ── BASE URL: auto-detect ─────────────────────────────────────────────────
-    // Jika berjalan di localhost (dev), pakai origin sendiri.
-    // Jika di-deploy (Railway / domain lain), pakai URL Railway.
-    const RAILWAY_URL = 'https://inkubator-production.up.railway.app';
+    // Priority:
+    //   1. window.BACKEND_URL — di-set oleh index.html (single source of truth)
+    //   2. localhost/LAN      — dev mode, pakai origin sendiri
+    //   3. Railway domain     — jika frontend di-serve dari Railway itu sendiri
+    //   4. Fallback hardcode  — Vercel / domain lain → pakai Railway URL
+    const RAILWAY_URL = 'https://yuyu-production.up.railway.app';
 
     function getBaseUrl() {
+        // Single source of truth dari index.html
+        if (window.BACKEND_URL) return window.BACKEND_URL;
+
         const host = window.location.hostname;
+        // Dev mode: server jalan lokal
         if (host === 'localhost' || host === '127.0.0.1' || host.startsWith('192.168.')) {
-            // Dev mode: server jalan lokal
             return window.location.origin;
         }
+        // Jika frontend di-serve langsung dari Railway
+        if (host.includes('railway.app')) {
+            return window.location.origin;
+        }
+        // Vercel, GitHub Pages, atau domain lain → arahkan ke Railway
         return RAILWAY_URL;
     }
 
@@ -84,7 +95,9 @@
             _reconnectDelay = 2000;
             console.log('[API] SSE terhubung ke:', getBaseUrl());
             emit('connected', null);
-            stopPollingFallback();
+            // Polling TETAP jalan paralel dengan SSE
+            // Railway sering buffer/timeout SSE — polling jadi primary data source
+            startPollingFallback();
         };
 
         _sseSource.onerror = (e) => {
@@ -173,19 +186,17 @@
     function startPollingFallback() {
         if (_pollingActive) return;
         _pollingActive = true;
-        console.log('[API] Polling fallback aktif, target:', getBaseUrl());
+        console.log('[API] Polling aktif (paralel SSE), target:', getBaseUrl());
 
         async function pollOnce() {
-            if (_sseConnected) { stopPollingFallback(); return; }
-
+            // Polling SELALU jalan — Railway sering buffer/timeout SSE
             try {
-                const res = await fetch(apiUrl('/api/data') + '?t=' + Date.now());
+                const res = await fetch(apiUrl('/api/latest') + '?t=' + Date.now());
                 if (res.ok) {
-                    const dataArr = await res.json();
-                    if (Array.isArray(dataArr) && dataArr.length > 0) {
-                        emit('data', dataArr[0]);
-                        emit('newData', dataArr[0]);
-                        emit('dataArray', dataArr);
+                    const d = await res.json();
+                    if (d && d.waktu) {
+                        emit('data', d);
+                        emit('newData', d);
                     }
                 }
             } catch {}
@@ -203,8 +214,8 @@
             } catch {}
         }
 
-        _pollingTimer = setInterval(pollOnce, 2000);
-        pollOnce();
+        _pollingTimer = setInterval(pollOnce, 5000);
+        pollOnce(); // Poll pertama langsung
     }
 
     function stopPollingFallback() {

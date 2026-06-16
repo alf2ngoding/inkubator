@@ -253,8 +253,6 @@ function checkFailsafe(suhu) {
 
 // ── DATA PROCESSOR ────────────────────────────────────────────────────────────
 function parseNum(v) { const n = Number(v); return isNaN(n) ? 0 : n; }
-let slotTerakhir = null;
-
 // Catat data terakhir dari Firebase untuk dedup (cegah proses data yang sama 2x)
 let lastFbDataHash = null;
 
@@ -263,13 +261,9 @@ function prosesData(raw) {
 
     if (!statusRunning && !stopOlehUser) { statusRunning = true; persistState(); }
 
-    // Throttle slot 10 detik
-    const now  = new Date();
-    const slot = Math.floor(now.getUTCSeconds() / 10) * 10;
-    now.setUTCSeconds(slot, 0);
+    // Gunakan timestamp ISO sebagai kunci (dedup sudah dilakukan di level Firebase hash)
+    const now   = new Date();
     const kunci = now.toISOString();
-    if (slotTerakhir === kunci) { logger.debug('Throttle: slot sama, skip'); return null; }
-    slotTerakhir = kunci;
 
     if (!statusRunning) { logger.debug('⏸️  STOP — data dibuang'); return null; }
 
@@ -392,7 +386,7 @@ const FB_POLL_INTERVAL_MS = 5000;
 async function pollFirebaseSensor() {
     try {
         fbPollCount++;
-        const raw = await fbRequest('GET', '/inkubator/sensor.json');
+        const raw = await fbRequest('GET', '/sensor.json');
         fbLastPollAt = new Date().toISOString();
 
         if (!raw || raw === 'null') {
@@ -434,16 +428,24 @@ async function pollFirebaseSensor() {
 //           supaya node Firebase selalu punya semua field.
 
 async function firebaseWriteCmd(patch) {
-    // Bangun cmd penuh dari ctrlState + patch
-    const cmd = {
-        lampu: patch.lampu  !== undefined ? patch.lampu  : (ctrlState.lampu  || 'AUTO'),
-        kipas: patch.kipas  !== undefined ? patch.kipas  : (ctrlState.kipas  || 'AUTO'),
-        motor: patch.motor  !== undefined ? patch.motor  : false,
-    };
+    // Format nested sesuai fbPollCommand Arduino:
+    // cmd/lampu  = {"state":"ON"|"OFF"|"AUTO"}
+    // cmd/kipas  = {"state":"ON"|"OFF"|"AUTO"}
+    // cmd/motor  = {"trigger":true|false}
 
     try {
-        await fbRequest('PUT', '/inkubator/cmd.json', cmd);
-        logger.info(`[FB CMD] PUT /inkubator/cmd.json → ${JSON.stringify(cmd)}`);
+        if (patch.lampu !== undefined) {
+            await fbRequest('PUT', '/cmd/lampu.json', { state: patch.lampu });
+            logger.info(`[FB CMD] PUT /cmd/lampu.json → ${patch.lampu}`);
+        }
+        if (patch.kipas !== undefined) {
+            await fbRequest('PUT', '/cmd/kipas.json', { state: patch.kipas });
+            logger.info(`[FB CMD] PUT /cmd/kipas.json → ${patch.kipas}`);
+        }
+        if (patch.motor !== undefined) {
+            await fbRequest('PUT', '/cmd/motor.json', { trigger: patch.motor === true });
+            logger.info(`[FB CMD] PUT /cmd/motor.json → trigger:${patch.motor}`);
+        }
         return true;
     } catch (err) {
         logger.warn(`[FB CMD ERROR] ${err.message}`);
@@ -636,8 +638,8 @@ app.get('/api/debug', (_req, res) => res.json({
         espTimeoutMs: ESP_TIMEOUT_MS,
     },
     throttle: {
-        slotTerakhir,
-        slotMs: 10000,
+        dedupHash: lastFbDataHash,
+        note:      'dedup by waktu+temperature+humidity hash',
     },
     server: {
         uptime:       process.uptime(),
